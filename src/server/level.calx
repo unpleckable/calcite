@@ -1220,6 +1220,8 @@ pub struct Level {
     adventure_base: i64 = -(1i64 << 40)
     adventure_made: i64 = 0
     lines: List<Entry> = List<Entry>()
+    // Rate-limit for "Trying to schedule tick in not loaded position" errors.
+    unloaded_tick_logs: i32 = 0
     /// The templates the server holds by ID, `StructureTemplateManager`'s `structureRepository`
     /// where a structure block saved one, `getOrCreate`, which every level has (CAL-415).
     pub templates: Map<String, Shared<Template>> = Map<String, Shared<Template>>()
@@ -3849,9 +3851,14 @@ impl Level {
 
     // `LevelTicks.schedule` of a tick at x, y, z in a chunk with no ticks of its own, which it
     // drops: `Util.logAndPauseIfInIde`'s error, the place as `BlockPos.toString` writes it
-    // (CAL-703).
+    // (CAL-703). Rate-limited to avoid flooding the log when updates cascade into unloaded chunks.
     fn unloaded_tick(mut self, x: i32, y: i32, z: i32) {
-        self.lines.push(Entry.error("Trying to schedule tick in not loaded position BlockPos\{x={x}, y={y}, z={z}\}"))
+        if self.unloaded_tick_logs < 20 {
+            self.lines.push(Entry.error("Trying to schedule tick in not loaded position BlockPos\{x={x}, y={y}, z={z}\}"))
+        } else if self.unloaded_tick_logs == 20 {
+            self.lines.push(Entry.warn("Suppressing further 'Trying to schedule tick in not loaded position' messages this session"))
+        }
+        self.unloaded_tick_logs += 1
     }
 
     /// Whether the block at `x`, `y`, `z` has a tick of the fluid `kind` scheduled.

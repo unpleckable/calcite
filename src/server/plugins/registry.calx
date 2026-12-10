@@ -1,0 +1,90 @@
+/// The plugin registry: what Calcite's boot sequence calls to bring plugins up (`P7.2`).
+///
+/// This is the one piece of "the host", as opposed to "the library a plugin calls", that this
+/// slice actually implements: a place `src/server/boot.calx` can hand every loaded plugin's
+/// manifest and command list to, so `/calcite plugins` and the command tree have something real
+/// to read. Loading a native plugin as a shared library (`P7.2`), tick budgets (`P7.3`), trust
+/// and isolation (`P7.4`), hot reload (`P7.5`) and per-plugin profiling (`P7.6`) are all still
+/// future P7.x work; see `PLUGIN_HOST_DESIGN.md`, "What's deferred".
+module server.plugins.registry
+
+import server.plugins.commands.{CommandRegistry}
+import server.plugins.manifest.{PluginManifest}
+import server.plugins.permissions.{PermissionRegistry}
+
+/// One loaded plugin: its manifest and its own command and permission registries. A plugin's
+/// event subscriptions live in the event buses it was given at load (`events.calx`), not here,
+/// since each event type needs its own `EventBus<T>` and the registry can't name them all
+/// generically without `dyn` support this slice doesn't lean on (see
+/// `PLUGIN_HOST_DESIGN.md`).
+pub struct LoadedPlugin {
+    pub manifest: PluginManifest
+    pub commands: CommandRegistry
+    pub permissions: PermissionRegistry
+}
+
+/// Why a plugin failed to load.
+pub enum LoadError {
+    /// Another plugin with the same ID is already loaded.
+    DuplicateId(String)
+    /// A dependency in the manifest isn't loaded (or isn't loaded yet; this slice doesn't order
+    /// loads by dependency, see below).
+    MissingDependency(String, String)
+    /// A dependency is loaded, but at a different API major version (D35).
+    ApiMismatch(String, i32, i32)
+}
+
+/// Every plugin this Calcite process has loaded, in load order.
+pub struct PluginRegistry {
+    plugins: List<LoadedPlugin>
+}
+
+impl PluginRegistry {
+    pub fn new() -> PluginRegistry {
+        return PluginRegistry { plugins: [] }
+    }
+
+    /// Registers a loaded plugin. Checks the manifest's dependencies are already loaded at a
+    /// matching API major version (D35), and that no two plugins share an ID. This slice loads
+    /// plugins in whatever order the caller registers them in rather than computing a load
+    /// order from the dependency graph (`P7.2`'s "libraries load in parallel" isn't done here
+    /// either); a plugin whose dependency isn't loaded yet should be registered after it.
+    pub fn register(self: mut PluginRegistry, manifest: PluginManifest, commands: CommandRegistry, permissions: PermissionRegistry) -> LoadError? {
+        for p in self.plugins {
+            if p.manifest.id == manifest.id {
+                return some(LoadError.DuplicateId(manifest.id))
+            }
+        }
+        for dep in manifest.depends_on {
+            var found = false
+            for p in self.plugins {
+                if p.manifest.id == dep.id {
+                    if p.manifest.api != dep.api {
+                        return some(LoadError.ApiMismatch(dep.id, dep.api, p.manifest.api))
+                    }
+                    found = true
+                }
+            }
+            if not found {
+                return some(LoadError.MissingDependency(manifest.id, dep.id))
+            }
+        }
+        self.plugins.push(LoadedPlugin { manifest: manifest, commands: commands, permissions: permissions })
+        return none
+    }
+
+    /// Every loaded plugin, in load order. `/calcite plugins` and the boot log read from this.
+    pub fn loaded(self) -> List<LoadedPlugin> {
+        return self.plugins
+    }
+
+    /// The loaded plugin with this ID, if any.
+    pub fn find(self, id: String) -> LoadedPlugin? {
+        for p in self.plugins {
+            if p.manifest.id == id {
+                return some(p)
+            }
+        }
+        return none
+    }
+}

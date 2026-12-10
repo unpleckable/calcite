@@ -1,0 +1,127 @@
+/// Sample addon 3 of 5: zombie heart, ported from `../zombieheart/zombieheart.calx`'s imagined
+/// syntax to the explicit, interim registration API in `src/server/plugins/` (Phase 7 slice,
+/// G7.1).
+///
+/// Stresses entity and loot events, and a custom item made from a vanilla item plus data
+/// components (HOST_API.md's coverage table for Zombie heart). What's different from the
+/// original and why is called out next to each piece; `plugins/api/PLUGIN_HOST_DESIGN.md` has
+/// the full account. In short: no typed `Item`/`Enchantment`/`Particle` registries exist in this
+/// slice (`items.calx`'s note), so every vanilla reference is a plain vanilla ID string, and
+/// `region.random()` is stood in for by a seeded stream the plugin itself owns, since there's no
+/// `Region` view here to own one per D44.
+module plugins.zombieheart
+
+import server.plugins.config
+import server.plugins.events.{EntityDeathEvent, ItemConsumedEvent, ItemSnapshot}
+import server.plugins.items.{CustomItemSpec}
+import server.plugins.manifest.{PluginManifest}
+import std.random.{Random}
+
+import std.toml
+
+/// Config for this plugin, matching the original's `@config struct Config` field for field.
+pub struct Config {
+    pub chance: f64
+    pub looting_bonus: f64
+    pub heal: f32
+}
+
+/// Reads `plugins/zombieheart/config.toml`, filling in the original's defaults for any field
+/// that's missing, and writes the file back out, the same `load_config` pattern `homes_v0` uses.
+/// Stands in for `@config struct Config`.
+pub fn load_config(plugins_dir: String) -> Config ! Error {
+    let table = config.read_config_table(plugins_dir, "zombieheart")
+    let loaded = Config {
+        chance: config.float(table, "chance", 0.05),
+        looting_bonus: config.float(table, "looting_bonus", 0.02),
+        heal: f32(config.float(table, "heal", 6.0)),
+    }
+    var out: LinkedMap<String, toml.Toml> = LinkedMap()
+    out.insert(String("chance"), toml.Toml.Float(loaded.chance))
+    out.insert(String("looting_bonus"), toml.Toml.Float(loaded.looting_bonus))
+    out.insert(String("heal"), toml.Toml.Float(f64(loaded.heal)))
+    try config.write_config(plugins_dir, "zombieheart", out)
+    return loaded
+}
+
+/// Builds this plugin's manifest, matching `@plugin(id: "zombieheart", name: "Zombie heart",
+/// version: "0.1.0", api: 1)` in the original.
+pub fn manifest() -> PluginManifest {
+    return PluginManifest.new("zombieheart", "Zombie heart", "0.1.0", 1)
+}
+
+/// The custom item itself: a vanilla `red_dye` carrying this plugin's `custom_data` marker plus
+/// the same name, lore, rarity, glint, stack size, consumable and food components the original
+/// declares on `@item("heart") const HEART`. The component values are plain vanilla IDs and
+/// literal numbers here rather than `Component.*` builders or `t"..."` text (see `items.calx`'s
+/// note on why), so a real host still has to turn `"item_name"` / `"<red>Zombie heart"` into an
+/// actual text component when it reads this list back.
+pub fn heart_item() -> CustomItemSpec {
+    return CustomItemSpec.new("zombieheart", "heart", "minecraft:red_dye")
+        .with_component("item_name", "<red>Zombie heart")
+        .with_component("lore", "<gray>Still beating. Eat it to heal.")
+        .with_component("rarity", "uncommon")
+        .with_component("enchantment_glint_override", "true")
+        .with_component("max_stack_size", "16")
+        .with_component("consumable_seconds", "1.6")
+        .with_component("consumable_sound", "minecraft:entity.generic.eat")
+        .with_component("food_nutrition", "2")
+        .with_component("food_saturation", "0.4")
+        .with_component("food_can_always_eat", "true")
+}
+
+/// What `load` builds: the config-derived roll chance, the item spec, and this plugin's own
+/// random stream (`region.random()` in the original -- see the module doc for why it's plain
+/// `std.random.Random` here rather than one stream per region, D44).
+pub struct ZombieHeart {
+    pub cfg: Config
+    pub heart: CustomItemSpec
+    pub rng: Random
+}
+
+/// Loads the plugin: reads its config and builds the item spec. Stands in for the original's
+/// `@plugin`, `@config` and `@item` attributes.
+pub fn load(plugins_dir: String, seed: u64) -> ZombieHeart ! Error {
+    let cfg = try load_config(plugins_dir)
+    return ZombieHeart { cfg: cfg, heart: heart_item(), rng: Random.new(seed) }
+}
+
+/// `@on(EntityDeath)`'s handler: a zombie a player hurt in the last 100 ticks sometimes drops a
+/// zombie heart, the roll improved by the weapon's Looting level. A real host registers this
+/// into an `EntityDeathEvent` `EventBus` (`events.calx`) and calls it with `self.rng` borrowed
+/// mutably, since the roll has to come from this plugin's own stream and not vanilla's
+/// (HOST_API.md: "Randomness and time come from the host", D44) -- a plain `fn(mut T)` handler
+/// (the shape `EventBus<T>` dispatches to) can't also carry `self` alongside `event`, so a real
+/// caller closes over `self.rng` the way `on_player_move` in `homes_v0` notes a caller must for
+/// `Homes.warmups`.
+pub fn on_entity_death(self: mut ZombieHeart, event: mut EntityDeathEvent) {
+    if event.entity_kind != "minecraft:zombie" {
+        return
+    }
+    if event.player_kill_uuid == none {
+        return
+    }
+    let looting = if let weapon = event.weapon {
+        weapon.enchantment_level("minecraft:looting")
+    } else {
+        0
+    }
+    let chance = self.cfg.chance + self.cfg.looting_bonus * f64(looting)
+    if not self.rng.chance(chance) {
+        return
+    }
+    event.drops.push(self.heart.marker())
+}
+
+/// `@on(ItemConsumed)`'s handler: eating a zombie heart heals the player for `config.heal`. The
+/// original also spawns heart particles at the player's eye position
+/// (`region.world.particles(...)`); there's no `World` view in this slice to spawn them from, so
+/// this handler only returns whether the item matched and the heal amount, leaving the particle
+/// effect and the actual healing call to the host, which does have a `World` and a `Player` to
+/// act on (see `PLUGIN_HOST_DESIGN.md`, "World and blocks").
+pub fn on_item_consumed(self: ZombieHeart, event: ItemConsumedEvent) -> f32? {
+    if event.item.custom_data_item != self.heart.marker() {
+        return none
+    }
+    return some(self.cfg.heal)
+}

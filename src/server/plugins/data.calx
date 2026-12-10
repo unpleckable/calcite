@@ -1,0 +1,108 @@
+/// Persistent and session data, saved beside the world and keyed by UUID (HOST_API.md
+/// "Persistent and session data", D36).
+///
+/// Stands in for `@save(per: Player | Entity | Chunk) struct T`, `@session(per: Player) struct
+/// T` and `x.data(T)`. The real library decodes a value the first time a handler touches it and
+/// writes it back if it changed, keyed by field names in an NBT compound, so it reads with
+/// ordinary NBT tools and takes new fields with their defaults for free. Without attribute
+/// codegen written in this slice (a `@save` attribute generating `(T) -> Tag` and `Tag -> T` is
+/// buildable on D124, just not built here -- see `PLUGIN_HOST_DESIGN.md`), this slice pushes
+/// that encode/decode step out to the plugin: a `@save` struct here is instead stored as a
+/// `PlayerSaveData` whose fields a plugin reads and writes through small named accessors it
+/// writes once per field (see `homes_v0` for the pattern). `PLUGIN_HOST_DESIGN.md` says what a
+/// generated encoder would remove.
+module server.plugins.data
+
+import std.fs
+import std.nbt.{NbtFile, Tag}
+
+/// One player's saved NBT compound for one plugin, loaded once and kept for the rest of the
+/// player's session, written back on autosave and at shutdown (HOST_API.md: "Data is saved with
+/// the world's autosave and at shutdown"). Stands in for the view `p.data(T)` gives for a
+/// `@save(per: Player) struct T`.
+pub struct PlayerSaveData {
+    pub plugin_id: String
+    pub player_uuid: String
+    pub root: Tag
+    dirty: bool
+}
+
+/// Where this slice keeps plugin save data beside the world, mirroring D36's "beside the
+/// world" for the real library without needing the world's own save path wired in here: a
+/// plugin host built from this slice passes its own `world_dir`.
+pub fn player_data_path(world_dir: String, plugin_id: String, player_uuid: String) -> String {
+    return "{world_dir}/plugins/{plugin_id}/data/players/{player_uuid}.nbt"
+}
+
+/// Loads `plugin_id`'s saved compound for `player_uuid`, or an empty one if there's none yet
+/// (a new player, or one this plugin hasn't seen). Stands in for the first touch of `p.data(T)`.
+pub fn load_player_data(world_dir: String, plugin_id: String, player_uuid: String) -> PlayerSaveData {
+    let path = player_data_path(world_dir, plugin_id, player_uuid)
+    if let ok(file) = NbtFile.open(path) {
+        return PlayerSaveData { plugin_id: plugin_id, player_uuid: player_uuid, root: file.root, dirty: false }
+    }
+    return PlayerSaveData { plugin_id: plugin_id, player_uuid: player_uuid, root: Tag.Compound(LinkedMap()), dirty: false }
+}
+
+/// Writes `data` back to disk if it changed since it was loaded or last saved. Call at autosave
+/// and at shutdown (HOST_API.md: "Data is saved with the world's autosave and at shutdown").
+/// Returns whether it actually wrote.
+pub fn save_player_data(world_dir: String, data: mut PlayerSaveData) -> bool ! Error {
+    if not data.dirty {
+        return false
+    }
+    let path = player_data_path(world_dir, data.plugin_id, data.player_uuid)
+    let dir_end = path.rfind("/") else fail "bad save path: {path}"
+    try fs.make_dir_all(path[0..dir_end])
+    try NbtFile.new(data.root).save(path)
+    data.dirty = false
+    return true
+}
+
+/// Marks `data` as changed, so the next `save_player_data` actually writes it. A field
+/// accessor a plugin writes for its own `@save` struct calls this after it mutates `root`.
+pub fn mark_dirty(data: mut PlayerSaveData) {
+    data.dirty = true
+}
+
+/// Per-chunk saved data (HOST_API.md: `@save(per: Chunk) struct T`), keyed by dimension and
+/// chunk position so it stays with the chunk through splits and merges (D22, D47). Not used by
+/// the two ported samples; kept so the key scheme matches HOST_API.md's coverage table for
+/// supply drops.
+pub fn chunk_data_path(world_dir: String, plugin_id: String, dimension: String, chunk_x: i32, chunk_z: i32) -> String {
+    return "{world_dir}/plugins/{plugin_id}/data/chunks/{dimension}/{chunk_x}.{chunk_z}.nbt"
+}
+
+/// Session data: kept for an online player, never saved, dropped when they log out (HOST_API.md
+/// `@session(per: Player) struct T`). Since nothing here is written to disk, this is a plain
+/// in-memory map rather than NBT, keyed by player UUID.
+pub struct SessionStore<T> {
+    by_player: Map<String, T>
+}
+
+impl<T: Copy> SessionStore<T> {
+    pub fn new() -> SessionStore<T> {
+        return SessionStore { by_player: Map() }
+    }
+
+    /// The session value for `player_uuid`, creating it from `default()` the first time this
+    /// player is seen this session. Stands in for `p.data(T)` on a `@session` type.
+    pub fn get_or_default(self: mut SessionStore<T>, player_uuid: String, default: fn() -> T) -> T {
+        if let v = self.by_player.get(player_uuid) {
+            return v
+        }
+        let v = default()
+        self.by_player.insert(String(player_uuid), v)
+        return v
+    }
+
+    pub fn set(self: mut SessionStore<T>, player_uuid: String, value: T) {
+        self.by_player.insert(String(player_uuid), value)
+    }
+
+    /// Drops `player_uuid`'s session data. Call when they log out (HOST_API.md: session data
+    /// "with the online player ... dropped when they log out").
+    pub fn remove(self: mut SessionStore<T>, player_uuid: String) {
+        _ = self.by_player.remove(player_uuid)
+    }
+}

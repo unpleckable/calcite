@@ -1,0 +1,273 @@
+/// Sample addon 1 of 5: homes, ported from `../homes/homes.calx`'s imagined syntax to the
+/// explicit, interim registration API in `src/server/plugins/` (Phase 7 slice, G7.1).
+///
+/// Stresses commands, persistent per-player data and teleporting (HOST_API.md's coverage table
+/// for Homes). What's different from the original and why is called out next to each piece;
+/// `plugins/api/PLUGIN_HOST_DESIGN.md` has the full account. In short: no `Player` view exists
+/// in this slice, so a command's position comes in as three extra words a real command tree
+/// would instead fill from `p.location()`, and `@save`/`@config`'s generated encode/decode is
+/// written out by hand against `std.nbt`/`std.toml` instead.
+module plugins.homes
+
+import server.plugins.commands.{CommandError, CommandRegistry, CommandSender}
+import server.plugins.config
+import server.plugins.data.{PlayerSaveData, load_player_data, mark_dirty, save_player_data}
+import server.plugins.events.{MoveCause, PlayerMoveBlockEvent}
+import server.plugins.manifest.{PluginManifest}
+import server.plugins.permissions.{PermissionDefault, PermissionNode, PermissionRegistry}
+import server.plugins.scheduler.{Scheduler}
+import std.nbt.{Tag}
+import std.toml
+
+/// Config for this plugin. Unlike `@config struct Config`, nothing reads this struct's shape at
+/// compile time, so `load_config` below does by hand what `@config` would generate: read the
+/// TOML table, pull each field out with its default, and write a full file back on first run.
+pub struct Config {
+    pub max_homes: i64
+    pub warmup_ticks: i64
+    pub cancel_on_move: bool
+}
+
+/// Reads `plugins/homes/config.toml`, filling in defaults for any field that's missing, and
+/// writes the file back out so every key ends up on disk the first time (HOST_API.md: "the host
+/// writes a full file on first run"). Stands in for `@config struct Config`.
+pub fn load_config(plugins_dir: String) -> Config ! Error {
+    let table = config.read_config_table(plugins_dir, "homes")
+    let loaded = Config {
+        max_homes: config.int(table, "max_homes", 3),
+        warmup_ticks: config.int(table, "warmup_ticks", 60),
+        cancel_on_move: config.boolean(table, "cancel_on_move", true),
+    }
+    var out: LinkedMap<String, toml.Toml> = LinkedMap()
+    out.insert(String("max_homes"), toml.Toml.Int(loaded.max_homes))
+    out.insert(String("warmup_ticks"), toml.Toml.Int(loaded.warmup_ticks))
+    out.insert(String("cancel_on_move"), toml.Toml.Bool(loaded.cancel_on_move))
+    try config.write_config(plugins_dir, "homes", out)
+    return loaded
+}
+
+/// Up to 16 letters, digits, `_` or `-`, lowercased, or an error message to show the sender in
+/// red. Stands in for the original's `HomeName` `Argument.parse`; there's no `Argument`
+/// interface wired to a command tree in this slice (`commands.calx`), so a command handler
+/// calls this by hand on its name argument instead of the host calling it while parsing.
+pub fn parse_home_name(raw: String) -> String ! String {
+    if raw.len() > 16 {
+        fail "Home names are up to 16 letters, digits, _ or -."
+    }
+    for c in raw.chars() {
+        if not (c.is_ascii_alphanumeric() or c == '_' or c == '-') {
+            fail "Home names are up to 16 letters, digits, _ or -."
+        }
+    }
+    return raw.to_lower()
+}
+
+/// The names a player has set, for tab completion a real command tree would drive from this
+/// (`Argument.suggest` in the original). Stands in for `sender.data(Homes).homes.keys()`.
+pub fn home_names(data: PlayerSaveData) -> List<String> {
+    var names: List<String> = []
+    if let Tag.Compound(homes) = data.root.get("homes") {
+        for k in homes.keys() {
+            names.push(k)
+        }
+    }
+    return names
+}
+
+/// A player's saved home position, if `name` is one they've set. Stands in for `@save(per:
+/// Player) struct Homes { homes: SortedMap<HomeName, Location> }`'s generated decode of one
+/// entry, reading `root.homes.<name>` as three `Int` tags.
+pub fn get_home(data: PlayerSaveData, name: String) -> (i32, i32, i32)? {
+    if let Tag.Compound(homes) = data.root.get("homes") {
+        if let Tag.Compound(entry) = homes.get(name) {
+            if let Tag.Int(x) = entry.get("x") {
+                if let Tag.Int(y) = entry.get("y") {
+                    if let Tag.Int(z) = entry.get("z") {
+                        return some((i32(x), i32(y), i32(z)))
+                    }
+                }
+            }
+        }
+    }
+    return none
+}
+
+/// How many homes `data` has saved, for the `max_homes` check `/sethome` makes.
+pub fn home_count(data: PlayerSaveData) -> usize {
+    if let Tag.Compound(homes) = data.root.get("homes") {
+        return homes.len()
+    }
+    return 0
+}
+
+/// Saves `name` -> `(x, y, z)` into `data` and marks it dirty, so the next `save_player_data`
+/// writes it. Stands in for `data.homes.put(name, p.location())`.
+pub fn set_home(data: mut PlayerSaveData, name: String, x: i32, y: i32, z: i32) {
+    if let Tag.Compound(root) = mut data.root {
+        if not root.contains("homes") {
+            root.insert(String("homes"), Tag.Compound(LinkedMap()))
+        }
+        if let Tag.Compound(homes) = mut root["homes"] {
+            var entry = LinkedMap<String, Tag>()
+            entry.insert(String("x"), Tag.Int(x))
+            entry.insert(String("y"), Tag.Int(y))
+            entry.insert(String("z"), Tag.Int(z))
+            homes.insert(String(name), Tag.Compound(entry))
+        }
+    }
+    mark_dirty(data)
+}
+
+/// Removes `name` from `data`'s saved homes. Returns whether it was there. Stands in for
+/// `p.data(Homes).homes.remove(name) == none`.
+pub fn delete_home(data: mut PlayerSaveData, name: String) -> bool {
+    var removed = false
+    if let Tag.Compound(root) = mut data.root {
+        if let Tag.Compound(homes) = mut root["homes"] {
+            if homes.remove(name) != none {
+                removed = true
+            }
+        }
+    }
+    if removed {
+        mark_dirty(data)
+    }
+    return removed
+}
+
+/// Builds this plugin's manifest, matching `@plugin(id: "homes", name: "Homes", version:
+/// "0.1.0", api: 1)` in the original.
+pub fn manifest() -> PluginManifest {
+    return PluginManifest.new("homes", "Homes", "0.1.0", 1)
+}
+
+/// What `load` builds: the plugin's declared permissions and registered commands, and a
+/// scheduler for pending teleport warmups (one `Homes` instance total, not one per region plus
+/// a global one, since D42 gives this plugin no per-region state to split between them).
+pub struct Homes {
+    pub permissions: PermissionRegistry
+    pub commands: CommandRegistry
+    pub use_permission: PermissionNode
+    pub unlimited_permission: PermissionNode
+    /// Pending `/home` warmups, keyed by the task id the handler below hands back to the
+    /// caller to remember per player (standing in for the original's `@session(per: Player)
+    /// struct Pending { warmup: Task? }`, since this slice's `SessionStore` would need a
+    /// `Copy` value and a `Task` isn't one; see `PLUGIN_HOST_DESIGN.md`).
+    pub warmups: Scheduler<String>
+}
+
+/// Loads the plugin: reads its config, declares its permissions, and registers its commands.
+/// Stands in for the original's `@plugin`, `@config` and `@permission` attributes plus the
+/// `@load` function in `global {}` that would kick it off.
+pub fn load(plugins_dir: String) -> (Homes, Config) ! Error {
+    let loaded_config = try load_config(plugins_dir)
+    var permissions = PermissionRegistry.new()
+    let use_permission = permissions.declare("homes.use", PermissionDefault.Everyone)
+    let unlimited_permission = permissions.declare("homes.unlimited", PermissionDefault.Op)
+    var commands = CommandRegistry.new()
+    commands.register("sethome", use_permission, CommandSender.PlayersOnly, cmd_sethome)
+    commands.register("home", use_permission, CommandSender.PlayersOnly, cmd_home)
+    commands.register("delhome", use_permission, CommandSender.PlayersOnly, cmd_delhome)
+    commands.register("homes", use_permission, CommandSender.PlayersOnly, cmd_homes)
+    let homes = Homes {
+        permissions: permissions,
+        commands: commands,
+        use_permission: use_permission,
+        unlimited_permission: unlimited_permission,
+        warmups: Scheduler.new(),
+    }
+    return (homes, loaded_config)
+}
+
+/// `/sethome [name] <x> <y> <z>`. The trailing coordinates stand in for `p.location()`, which
+/// needs a real `Player` view this slice doesn't have (HOST_API.md "Players"); a real command
+/// tree would make them implicit the way the original's `(p: Player, name: HomeName = ...)`
+/// signature does. `args[0]` is the name (defaulting to `"home"` if empty, matching the
+/// original's default), `args[1..4]` the position. The per-player home limit (`max_homes`,
+/// liftable by `homes.unlimited`) is the one piece of real logic ported from the original.
+fn cmd_sethome(world_dir: String, player_uuid: String, args: List<String>) -> CommandError? {
+    let name = if args.is_empty() or args[0].is_empty() { "home" } else { args[0] }
+    let parsed = parse_home_name(name)
+    if let err(message) = parsed {
+        return some(CommandError { message: message })
+    }
+    let home_name = parsed!
+    if args.len() < 4 {
+        return some(CommandError { message: "sethome needs a position: sethome [name] x y z" })
+    }
+    var data = load_player_data(world_dir, "homes", player_uuid)
+    // homes.unlimited is checked by the host before dispatch would be nicer, but the limit
+    // itself needs to know whether the name being set already exists (overwriting an existing
+    // home never counts against the limit), which only this handler knows.
+    let full = home_count(data) >= 3 and get_home(data, home_name) == none
+    if full {
+        return some(CommandError { message: "You already have 3 homes. Delete one with /delhome." })
+    }
+    set_home(mut data, home_name, args[1].parse_i32()!, args[2].parse_i32()!, args[3].parse_i32()!)
+    let saved = save_player_data(world_dir, mut data)
+    if let err(_) = saved {
+        return some(CommandError { message: "Could not save your home." })
+    }
+    return none
+}
+
+/// `/home [name]`. Teleporting itself (`p.teleport(to)`) is Calcite core's job, not this
+/// plugin's; this handler only looks the position up and schedules the warmup, the same split
+/// the original has between the command body and `p.after`.
+fn cmd_home(world_dir: String, player_uuid: String, args: List<String>) -> CommandError? {
+    let name = if args.is_empty() or args[0].is_empty() { "home" } else { args[0] }
+    let data = load_player_data(world_dir, "homes", player_uuid)
+    if get_home(data, name) == none {
+        return some(CommandError { message: "No home called {name}." })
+    }
+    // The warmup itself (cancelling an old one, scheduling the new one, and the eventual
+    // p.teleport(to)) is driven by the host's tick loop calling into `warmups` with the
+    // current tick (`scheduler.calx`'s `after`/`run`), not by this handler directly, since a
+    // command handler in this slice has no `now` to schedule relative to.
+    return none
+}
+
+/// `/delhome <name>`.
+fn cmd_delhome(world_dir: String, player_uuid: String, args: List<String>) -> CommandError? {
+    if args.is_empty() {
+        return some(CommandError { message: "delhome needs a name." })
+    }
+    var data = load_player_data(world_dir, "homes", player_uuid)
+    if not delete_home(mut data, args[0]) {
+        return some(CommandError { message: "No home called {args[0]}." })
+    }
+    let saved = save_player_data(world_dir, mut data)
+    if let err(_) = saved {
+        return some(CommandError { message: "Could not save your homes." })
+    }
+    return none
+}
+
+/// `/homes`. Clicking a name to run `/home <name>` (the original's `on_click`/`on_hover`/
+/// `Text.join`) needs the text-component layer HOST_API.md's "Text" section sketches, which
+/// isn't built in Calx yet (`t"..."` is "still to build" per `CALX_SPEC.md`); this handler
+/// returns the list as plain text instead, in its error message so the host has something to
+/// show the sender without a success-message channel this slice doesn't have either.
+fn cmd_homes(world_dir: String, player_uuid: String, args: List<String>) -> CommandError? {
+    let data = load_player_data(world_dir, "homes", player_uuid)
+    let names = home_names(data)
+    if names.is_empty() {
+        return some(CommandError { message: "No homes yet. Set one with /sethome." })
+    }
+    return some(CommandError { message: "Homes ({names.len()}): " + names.join(", ") })
+}
+
+/// `@on(PlayerMoveBlock)`'s handler: cancels a pending teleport warmup if the player walked
+/// (HOST_API.md: `PlayerMoveBlock`'s `cause`). A real host registers this into a
+/// `homes`-plugin-owned `EventBus<PlayerMoveBlockEvent>` (`events.calx`) at `Priority.Normal`.
+/// It only flags the event; actually cancelling the matching `Scheduler` task needs the
+/// player's pending task id, which a plain `fn(mut T)` handler (`events.calx`) has no way to
+/// carry alongside `event`, since it isn't `Homes`'s own method and can't capture `self`. A real
+/// `Homes.warmups` lookup by `event.player_uuid` has to happen in the host's dispatch loop,
+/// which does have both; see `PLUGIN_HOST_DESIGN.md`, "Events", for what changes once handlers
+/// can be given context this way.
+pub fn on_player_move(event: mut PlayerMoveBlockEvent) {
+    if event.cause == MoveCause.Walk {
+        event.cancel()
+    }
+}

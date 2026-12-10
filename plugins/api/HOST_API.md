@@ -7,6 +7,8 @@ description: The one contract both native Calx plugins and WASM addons build aga
 
 Status: v0 sketch (`P0.5`). This is the one contract both plugin kinds build against. Native Calx bindings, WASM imports and the reference docs are all generated from it, so everything here has to work in both kinds of plugin. The calls are written as a Calx plugin sees them, in the imagined syntax of the [sample addons](../samples/README.md). The real definition is written in Phase 7 (`P7.1`).
 
+An interim slice of this contract, in real (not imagined) Calx, with the sugared `@plugin`/`@on`/`@command`/`@save` attribute syntax replaced by explicit registration calls, is implemented in `src/server/plugins/` and exercised by `plugins/samples/homes_v0/` and `plugins/samples/zombieheart_v0/`. [`PLUGIN_HOST_DESIGN.md`](PLUGIN_HOST_DESIGN.md) says exactly what's implemented, what the sugar would still need (some of it buildable today on D124's attribute codegen, some blocked on the ABI work below), and what's deferred to later `P7.x` work.
+
 ## Rules
 
 These come from [`docs/decisions.md`](../../docs/decisions.md):

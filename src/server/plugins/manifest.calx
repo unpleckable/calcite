@@ -1,0 +1,53 @@
+/// Plugin metadata, the way this slice knows a plugin before running any of its code.
+///
+/// `HOST_API.md`'s manifest is built by the compiler from `@plugin`, `@command`, `@on` and the
+/// rest, read off a module's attributes. Calx's `@attribute` mechanism is real (D124): a library
+/// function marked `@attribute` can read a struct's or module-level declaration's fields and
+/// generate code beside it. A `@plugin(...)` attribute reading a manifest's id/name/version off
+/// a declaration is buildable on that mechanism today; it just isn't built in this slice (writing
+/// and testing one is its own task -- see `plugins/api/PLUGIN_HOST_DESIGN.md`). What D124 does
+/// *not* restore is `region { }` / `global { }` as special blocks with hidden
+/// `region`/`config`/`server` parameters: D115 superseded that syntax, so a manifest's dependency
+/// list and an `@on` handler's scope still have nothing to attach to. This slice's manifest is a
+/// plain struct a plugin builds by calling `PluginManifest.new(...)` at the top of its own `fn
+/// load()` and handing to `PluginRegistry.register` (`registry.calx`). See
+/// `plugins/api/PLUGIN_HOST_DESIGN.md` for the fuller account.
+module server.plugins.manifest
+
+/// A plugin dependency: another plugin's ID and the API major version it was built against.
+/// Stands in for the dependency list `@plugin(...)` would read off imports (HOST_API.md "The
+/// manifest").
+pub struct Dependency {
+    pub id: String
+    pub api: i32
+}
+
+/// One plugin's identity, as the host needs to know it before running any of the plugin's code.
+/// Stands in for `@plugin(id:, name:, version:, api:)` (HOST_API.md "The manifest", D35).
+pub struct PluginManifest {
+    /// The plugin's ID: lowercase, used in paths (`plugins/<id>/config.toml`) and in save-data
+    /// keys (D36).
+    pub id: String
+    pub name: String
+    /// Semver, shown in logs and `/calcite plugins`.
+    pub version: String
+    /// The host API major version this plugin was built against (D35). Loads on any Calcite
+    /// with the same major version.
+    pub api: i32
+    pub depends_on: List<Dependency>
+}
+
+impl PluginManifest {
+    /// Builds a manifest with no dependencies. Stands in for the bare `@plugin(...)` line.
+    pub fn new(id: String, name: String, version: String, api: i32) -> PluginManifest {
+        return PluginManifest { id: id, name: name, version: version, api: api, depends_on: [] }
+    }
+
+    /// Returns this manifest with `dep` added to its dependency list, for chaining at the call
+    /// site: `PluginManifest.new(...).depends_on(Dependency { ... })`.
+    pub fn depends_on(self: own PluginManifest, dep: Dependency) -> PluginManifest {
+        var m = self
+        m.depends_on.push(dep)
+        return m
+    }
+}

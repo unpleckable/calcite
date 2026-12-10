@@ -1,0 +1,81 @@
+/// Permission nodes: declaring them, their defaults, and checking them.
+///
+/// Stands in for `@permission(node, default:)` (HOST_API.md "Permissions") until a plugin can
+/// attach an attribute to a `const` and have the host read it back out of the manifest. Here a
+/// plugin declares a node by calling `PermissionRegistry.declare` once at load and keeping the
+/// `PermissionNode` it gets back, instead of writing `const USE: Permission`.
+module server.plugins.permissions
+
+/// Who gets a permission node by default, absent an explicit grant or a permissions plugin
+/// (HOST_API.md "Permissions": "`everyone` or `op` as the default").
+pub enum PermissionDefault {
+    Everyone
+    Op
+    /// Op level 0-4, as vanilla's permission levels go, for a node stricter than plain `Op`
+    /// (`op(level)` in the sketch).
+    OpLevel(i32)
+}
+
+/// A declared permission node: its dotted name and its default. A plugin holds onto the value
+/// `PermissionRegistry.declare` returns and passes it to `has`, instead of a bare `const`.
+pub struct PermissionNode {
+    pub node: String
+    pub default: PermissionDefault
+}
+
+/// What `has` needs to know about one player to answer a check: their op level (0 when they
+/// aren't an op, matching vanilla) and the nodes explicitly granted or denied for them by name.
+/// Calcite core's own permission store fills this in; this slice doesn't implement that store,
+/// only the check against it (see `PLUGIN_HOST_DESIGN.md`, "deferred").
+pub struct PlayerPermissions {
+    pub op_level: i32
+    pub granted: List<String>
+    pub denied: List<String>
+}
+
+/// Every node a server's plugins have declared, by name, so `/calcite permissions` and a
+/// permissions-provider plugin can list them.
+pub struct PermissionRegistry {
+    nodes: List<PermissionNode>
+}
+
+impl PermissionRegistry {
+    pub fn new() -> PermissionRegistry {
+        return PermissionRegistry { nodes: [] }
+    }
+
+    /// Declares `node` with `default`, and returns the `PermissionNode` to check against later.
+    /// Declaring the same node twice keeps both; the host logs a warning for a plugin that does
+    /// (not implemented in this slice, see `PLUGIN_HOST_DESIGN.md`).
+    pub fn declare(self: mut PermissionRegistry, node: String, default: PermissionDefault) -> PermissionNode {
+        let n = PermissionNode { node: node, default: default }
+        self.nodes.push(n)
+        return n
+    }
+
+    /// Every node declared so far, in declaration order.
+    pub fn nodes(self) -> List<PermissionNode> {
+        return self.nodes
+    }
+}
+
+/// Whether `player` has `node`: an explicit deny wins over a grant, then an explicit grant, then
+/// the node's default against the player's op level. Stands in for `p.has(permission)`
+/// (HOST_API.md "Players").
+pub fn has(player: PlayerPermissions, node: PermissionNode) -> bool {
+    for d in player.denied {
+        if d == node.node {
+            return false
+        }
+    }
+    for g in player.granted {
+        if g == node.node {
+            return true
+        }
+    }
+    match node.default {
+        PermissionDefault.Everyone => return true,
+        PermissionDefault.Op => return player.op_level > 0,
+        PermissionDefault.OpLevel(level) => return player.op_level >= level,
+    }
+}

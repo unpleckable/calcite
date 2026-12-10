@@ -1,0 +1,101 @@
+/// Tick-relative scheduling: one-shot delayed callbacks and repeating timers (HOST_API.md
+/// "Scheduling").
+///
+/// Stands in for `p.after(ticks:) |p| { }`, `e.after(...)`, `chunk.after(...)` and
+/// `@every(ticks:)`. The real API runs a task back in whichever region its target (a player, an
+/// entity, a chunk) is in when it fires, and drops a player's task if they log out first; this
+/// slice's `Scheduler<T>` is generic over what gets passed to a fired callback (`T`) and leaves
+/// resolving "where the target is now" to whoever calls `run` (see `PLUGIN_HOST_DESIGN.md`,
+/// "deferred").
+module server.plugins.scheduler
+
+/// A scheduled callback. `id` is the handle a plugin keeps to cancel it later, matching
+/// HOST_API.md's "`Task` is a handle, so it can be stored in session or saved data".
+pub struct Task<T> {
+    pub id: u64
+    due: i64
+    /// Ticks between runs, or 0 for a one-shot task (`p.after`) rather than a timer (`@every`).
+    repeat_ticks: i64
+    cancelled: bool
+    callback: fn(mut T)
+}
+
+/// One plugin instance's scheduled tasks: a region's, or the global instance's.
+pub struct Scheduler<T> {
+    next_id: u64
+    tasks: List<Task<T>>
+}
+
+impl<T> Scheduler<T> {
+    pub fn new() -> Scheduler<T> {
+        return Scheduler { next_id: 1, tasks: [] }
+    }
+
+    /// Schedules `callback` to run once, `ticks` from `now`. Stands in for
+    /// `p.after(ticks: n) |p| { }`. Returns the task's handle.
+    pub fn after(self: mut Scheduler<T>, now: i64, ticks: i64, callback: fn(mut T)) -> u64 {
+        return self.schedule(now, ticks, 0, callback)
+    }
+
+    /// Schedules `callback` to run every `ticks` ticks, starting `ticks` from `now`. Stands in
+    /// for `@every(ticks: n)` in `global { }`.
+    pub fn every(self: mut Scheduler<T>, now: i64, ticks: i64, callback: fn(mut T)) -> u64 {
+        return self.schedule(now, ticks, ticks, callback)
+    }
+
+    fn schedule(self: mut Scheduler<T>, now: i64, ticks: i64, repeat_ticks: i64, callback: fn(mut T)) -> u64 {
+        let id = self.next_id
+        self.next_id += 1
+        self.tasks.push(Task { id: id, due: now + ticks, repeat_ticks: repeat_ticks, cancelled: false, callback: callback })
+        return id
+    }
+
+    /// Cancels the task `id` refers to. A no-op if it already fired, or never existed, which is
+    /// what makes it safe to call on a handle read back out of saved data (HOST_API.md: a task
+    /// handle "can be stored in session or saved data").
+    pub fn cancel(self: mut Scheduler<T>, id: u64) {
+        for i in 0usize..self.tasks.len() {
+            if self.tasks[i].id == id {
+                self.tasks[i].cancelled = true
+            }
+        }
+    }
+
+    /// Whether `id` is still pending (not fired, not cancelled). Lets `@every`-style callers
+    /// check a task before acting on it, the way `Pending.warmup` is checked in the homes
+    /// sample.
+    pub fn is_pending(self, id: u64) -> bool {
+        for t in self.tasks {
+            if t.id == id {
+                return not t.cancelled
+            }
+        }
+        return false
+    }
+
+    /// Runs every task due at or before `now`, in `context`, then drops one-shots and
+    /// reschedules timers. Call once per tick, per instance (once per region's tasks, once for
+    /// the global instance's).
+    pub fn run(self: mut Scheduler<T>, now: i64, context: mut T) {
+        var keep: List<Task<T>> = []
+        for t in self.tasks {
+            if t.cancelled {
+                continue
+            }
+            if t.due > now {
+                keep.push(t)
+                continue
+            }
+            t.callback(context)
+            if t.repeat_ticks > 0 {
+                keep.push(Task { id: t.id, due: now + t.repeat_ticks, repeat_ticks: t.repeat_ticks, cancelled: false, callback: t.callback })
+            }
+        }
+        self.tasks = keep
+    }
+
+    /// How many tasks are still pending. Mostly for tests and the profiling view (`P7.6`).
+    pub fn len(self) -> usize {
+        return self.tasks.len()
+    }
+}

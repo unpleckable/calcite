@@ -1,0 +1,87 @@
+/// Command registration (HOST_API.md "Commands").
+///
+/// Stands in for `@command(path, permission:)` on a function, whose signature after the sender
+/// becomes the Brigadier tree the client gets, with the same tab completion and argument
+/// checking as vanilla's commands. Building that tree from a function's parameter types is
+/// buildable, today, as a `@attribute fn` reading the handler's `FnDecl` (D124; see
+/// `manifest.calx`'s note) -- but it would also need a full Brigadier node builder behind it,
+/// which is out of scope for this slice regardless of the attribute question. So this slice
+/// gives commands a literal path and a fixed list of `String` arguments, parsed by
+/// the plugin itself; a plugin that needs typed, tab-completed arguments still writes its own
+/// `Argument`-like `parse`/`suggest` pair (as `homes_v0` does for `HomeName`) and calls it from
+/// inside the handler, instead of the host doing it from the signature. See
+/// `PLUGIN_HOST_DESIGN.md`, "Commands", for exactly what's missing to close this gap.
+module server.plugins.commands
+
+import server.plugins.permissions.{PermissionNode}
+
+/// Who may run a command: only players, in their region, or players and the console
+/// (HOST_API.md: "The first parameter says who may run it"). A console-capable command runs at
+/// the barrier (D50) and can only touch what works in both places.
+pub enum CommandSender {
+    PlayersOnly
+    PlayersAndConsole
+}
+
+/// A failed command: the message shown to the sender, in red, as vanilla's own command errors
+/// are shown (HOST_API.md: "Failing with Text shows it to the sender in red").
+pub struct CommandError {
+    pub message: String
+}
+
+/// A registered command: its literal path (`"sethome"`, `"chatfilter mute"`), the permission
+/// needed to run it, who may run it, and the handler. The handler takes the server's
+/// `world_dir` (where this slice's per-player save data lives, `data.calx`), the UUID of the
+/// player who ran it (empty for the console), and the raw words after the literal path, and
+/// returns `none` on success or a message on failure. `world_dir` is passed rather than
+/// captured so the handler stays a plain, capture-free function (D42): the host passes the same
+/// value on every call, the way it would pass `config` and `server` as hidden parameters once
+/// Calx has them (`CALX_SPEC.md` "Codegen hooks").
+pub struct CommandSpec {
+    pub path: String
+    pub permission: PermissionNode
+    pub sender: CommandSender
+    handler: fn(String, String, List<String>) -> CommandError?
+}
+
+/// Every command a server's plugins have registered, in registration order. Stands in for the
+/// manifest's command list (HOST_API.md "The manifest": "Every @command: its path, argument
+/// types, permission and which context it runs in") and for sending the tree to clients, which
+/// this slice doesn't do: see `PLUGIN_HOST_DESIGN.md`.
+pub struct CommandRegistry {
+    commands: List<CommandSpec>
+}
+
+impl CommandRegistry {
+    pub fn new() -> CommandRegistry {
+        return CommandRegistry { commands: [] }
+    }
+
+    /// Registers a command at `path`, usable by anyone `permission` allows. Stands in for
+    /// `@command(path, permission:)` on a function.
+    pub fn register(self: mut CommandRegistry, path: String, permission: PermissionNode, sender: CommandSender, handler: fn(String, String, List<String>) -> CommandError?) {
+        self.commands.push(CommandSpec { path: path, permission: permission, sender: sender, handler: handler })
+    }
+
+    /// Finds the command registered at `path`, if any.
+    pub fn find(self, path: String) -> CommandSpec? {
+        for c in self.commands {
+            if c.path == path {
+                return some(c)
+            }
+        }
+        return none
+    }
+
+    pub fn commands(self) -> List<CommandSpec> {
+        return self.commands
+    }
+}
+
+/// Runs `spec`'s handler for `player_uuid` with `args`, the words typed after its literal path.
+/// The host is expected to have already checked `spec.permission` and `spec.sender` before
+/// calling this (HOST_API.md: the host filters clients' command trees by permission, and a
+/// console-capable command only runs what works at the barrier).
+pub fn dispatch(spec: CommandSpec, world_dir: String, player_uuid: String, args: List<String>) -> CommandError? {
+    return spec.handler(world_dir, player_uuid, args)
+}

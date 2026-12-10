@@ -1,0 +1,61 @@
+/// Custom items made from a vanilla item plus data components, needing no client mod and no
+/// resource pack (HOST_API.md "Items and custom content").
+///
+/// Stands in for `@item("id") const X = CustomItem { base:, components: [...] }`. The real
+/// library marks each stack with `{"calcite:item": "<plugin>:<id>"}` in vanilla's `custom_data`
+/// component (itself vanilla's, so it survives a trip through vanilla, D36) and generates
+/// `stack.is(X)`/`X.stack(count:)` from the `const`. Registries for vanilla items, components,
+/// enchantments and particles (`Item.red_dye`, `Component.food(...)`, `Enchantment.looting`,
+/// `Particle.heart`) are generated from vanilla's data in Phase 2 and aren't part of this
+/// slice's scope either, so `CustomItemSpec` below keeps every vanilla reference as a plain
+/// vanilla ID string (e.g. `"minecraft:red_dye"`) instead of a typed registry constant. See
+/// `PLUGIN_HOST_DESIGN.md`, "Items".
+module server.plugins.items
+
+/// A custom item: a vanilla base item plus Calcite's own marker, both carried in the stack's
+/// `custom_data`. `components` is left as a list of already-encoded component entries (name,
+/// value) rather than typed `Component.*` builders, for the same reason as the base item.
+pub struct CustomItemSpec {
+    pub plugin_id: String
+    pub item_id: String
+    pub base_vanilla_id: String
+    pub components: List<(String, String)>
+}
+
+impl CustomItemSpec {
+    /// Declares a custom item. Stands in for `@item(id)`.
+    pub fn new(plugin_id: String, item_id: String, base_vanilla_id: String) -> CustomItemSpec {
+        return CustomItemSpec { plugin_id: plugin_id, item_id: item_id, base_vanilla_id: base_vanilla_id, components: [] }
+    }
+
+    pub fn with_component(self: own CustomItemSpec, key: String, value: String) -> CustomItemSpec {
+        var s = self
+        s.components.push((key, value))
+        return s
+    }
+
+    /// The `custom_data` marker this item's stacks carry: `<plugin>:<id>`, matching
+    /// HOST_API.md's `{"calcite:item": "<plugin>:<id>"}`.
+    pub fn marker(self) -> String {
+        return "{self.plugin_id}:{self.item_id}"
+    }
+}
+
+/// An item stack as this slice represents it: enough to check against a `CustomItemSpec` and to
+/// build one from it. A real stack carries the rest of vanilla's item data too; see
+/// `events.calx`'s `ItemSnapshot` for the event-facing, read-only view.
+pub struct ItemStack {
+    pub vanilla_id: String
+    pub count: i32
+    pub custom_data_marker: String
+}
+
+/// Whether `stack` is `spec`. Stands in for `stack.is(X)`.
+pub fn is_custom_item(stack: ItemStack, spec: CustomItemSpec) -> bool {
+    return stack.custom_data_marker == spec.marker()
+}
+
+/// Builds a stack of `count` of `spec`. Stands in for `X.stack(count:)`.
+pub fn stack_of(spec: CustomItemSpec, count: i32) -> ItemStack {
+    return ItemStack { vanilla_id: spec.base_vanilla_id, count: count, custom_data_marker: spec.marker() }
+}

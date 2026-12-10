@@ -1,0 +1,69 @@
+/// Messages between a plugin's instances (HOST_API.md "Messages", D16, D46, D50).
+///
+/// Built directly on `std.mail`, which already gives region actors ordered delivery (D20,
+/// D115): a plugin's global instance is destination (and sender) id `0`, and each region is its
+/// region ID plus one, so ids never collide. Stands in for `send player_ref Msg { }`, `send
+/// global Msg { }`, `send region_at(...)` and `@receive`. What `send` doesn't get from
+/// `std.mail` for free is resolving "where is this player (or this chunk) right now" into a
+/// destination id, and the offline/keep and load/wait choices HOST_API.md describes
+/// (D46) -- this slice leaves that lookup to whoever drives the mailboxes (the host's region
+/// layout, `src/server/layout.calx`), and only wraps the send/receive plumbing. See
+/// `PLUGIN_HOST_DESIGN.md`, "Messages".
+module server.plugins.messages
+
+import std.mail.{Inbox, Mail, Outbox}
+
+/// The destination id `std.mail` uses for a plugin's global instance. Regions use their own
+/// region ID plus one, so `0` stays free for exactly this.
+pub const GLOBAL: u32 = 0
+
+/// One plugin instance's outbox and inbox for messages of type `M`. A region's instance and the
+/// global instance each keep one.
+pub struct PluginMailbox<M: Send> {
+    pub instance_id: u32
+    pub outbox: Outbox<u32, M>
+    pub inbox: Inbox<M>
+}
+
+impl<M: Send> PluginMailbox<M> {
+    pub fn new(instance_id: u32) -> PluginMailbox<M> {
+        return PluginMailbox { instance_id: instance_id, outbox: Outbox.new(), inbox: Inbox.new() }
+    }
+
+    /// Queues `message` to the global instance. Stands in for `send global Msg { }` from a
+    /// region.
+    pub fn send_to_global(self: mut PluginMailbox<M>, message: own M) {
+        self.outbox.send(GLOBAL, message)
+    }
+
+    /// Queues `message` to the region whose instance id is `region_id + 1`. Stands in for `send
+    /// region_at(world, pos, load:) Msg { }`, once the caller has already worked out which
+    /// region owns that chunk (HOST_API.md leaves the load-vs-wait choice to the caller too).
+    pub fn send_to_region(self: mut PluginMailbox<M>, region_id: u32, message: own M) {
+        self.outbox.send(region_id + 1, message)
+    }
+
+    /// Takes the next message sent to this instance and its sender's instance id, or `none`.
+    /// Call once per tick per `@receive`-shaped handler until it returns `none`. Stands in for
+    /// `@receive fn f(m: Msg)`.
+    pub fn next(self: mut PluginMailbox<M>) -> (u32, M)? {
+        return self.inbox.next()
+    }
+}
+
+/// Collects every instance's outbox into `mail` and delivers every letter to its inbox, in the
+/// order `std.mail` guarantees (ascending sender id, then send order). Call once per tick, after
+/// every region and the global instance have run (D50's exchange step), passing every mailbox
+/// in ascending `instance_id` order (the order `Mail.collect` requires).
+pub fn exchange<M: Send>(mailboxes: mut List<PluginMailbox<M>>, mail: mut Mail<u32, M>) {
+    for i in 0usize..mailboxes.len() {
+        mail.collect(mailboxes[i].instance_id, mut mailboxes[i].outbox)
+    }
+    while let letter = mail.next() {
+        for i in 0usize..mailboxes.len() {
+            if mailboxes[i].instance_id == letter.to {
+                mailboxes[i].inbox.deliver(letter.from, letter.message)
+            }
+        }
+    }
+}

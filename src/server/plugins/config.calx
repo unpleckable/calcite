@@ -1,0 +1,88 @@
+/// Plugin config: `plugins/<id>/config.toml`, with defaults for missing keys (HOST_API.md
+/// "Config").
+///
+/// Stands in for `@config struct Config`. The real library reflects over the struct's fields to
+/// fill gaps with their defaults and to write a full file on first run; a `@config` attribute
+/// doing that from a struct's `StructDecl` is buildable on D124, just not built in this slice
+/// (see `PLUGIN_HOST_DESIGN.md`), so this slice gives a plugin the pieces to do that itself:
+/// read the file into a `Toml` tree (falling back to an empty table), pull each field out with a
+/// default, and write the file back out so every key ends up on disk, exactly as HOST_API.md
+/// asks for, just not generated. See `homes_v0/homes.calx` for the pattern a plugin's own
+/// `load_config` follows.
+module server.plugins.config
+
+import std.fs
+import std.toml
+
+/// Where this slice keeps a plugin's config, matching HOST_API.md's `plugins/<id>/config.toml`.
+pub fn config_path(plugins_dir: String, plugin_id: String) -> String {
+    return "{plugins_dir}/{plugin_id}/config.toml"
+}
+
+/// The config file's table, parsed, or an empty table if the file doesn't exist yet (a plugin's
+/// first run). A `Toml` value that isn't a table at the root is also treated as empty; the
+/// plugin's own `load_config` is expected to then write a fresh one with `write_config`.
+pub fn read_config_table(plugins_dir: String, plugin_id: String) -> LinkedMap<String, toml.Toml> {
+    let path = config_path(plugins_dir, plugin_id)
+    if let ok(text) = fs.read_text(path) {
+        if let text_some = text {
+            if let ok(value) = toml.parse(text_some) {
+                if let toml.Toml.Table(t) = value {
+                    return t
+                }
+            }
+        }
+    }
+    return LinkedMap()
+}
+
+/// Writes `table` to `plugins/<id>/config.toml`, creating the directory if needed. Call once
+/// after `read_config_table` on a plugin's first run, with every field's default filled in, so
+/// the file on disk documents every key (HOST_API.md: "the host writes a full file on first
+/// run").
+pub fn write_config(plugins_dir: String, plugin_id: String, table: LinkedMap<String, toml.Toml>) ! Error {
+    let dir = "{plugins_dir}/{plugin_id}"
+    try fs.make_dir_all(dir)
+    let text = toml.write(toml.Toml.Table(table))
+    try fs.write_text(config_path(plugins_dir, plugin_id), text)
+}
+
+/// `table[key]` as a string, or `default` if the key is missing or isn't a string.
+pub fn string(table: LinkedMap<String, toml.Toml>, key: String, default: String) -> String {
+    if let v = table.find(key) {
+        if let toml.Toml.Str(s) = v {
+            return s
+        }
+    }
+    return default
+}
+
+/// `table[key]` as an integer, or `default` if the key is missing or isn't one.
+pub fn int(table: LinkedMap<String, toml.Toml>, key: String, default: i64) -> i64 {
+    if let v = table.find(key) {
+        if let toml.Toml.Int(n) = v {
+            return n
+        }
+    }
+    return default
+}
+
+/// `table[key]` as a float, or `default` if the key is missing or isn't one.
+pub fn float(table: LinkedMap<String, toml.Toml>, key: String, default: f64) -> f64 {
+    if let v = table.find(key) {
+        if let toml.Toml.Float(f) = v {
+            return f
+        }
+    }
+    return default
+}
+
+/// `table[key]` as a bool, or `default` if the key is missing or isn't one.
+pub fn boolean(table: LinkedMap<String, toml.Toml>, key: String, default: bool) -> bool {
+    if let v = table.find(key) {
+        if let toml.Toml.Bool(b) = v {
+            return b
+        }
+    }
+    return default
+}

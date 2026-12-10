@@ -1,0 +1,244 @@
+/// The event bus: typed events with priorities and cancellation (HOST_API.md "Events").
+///
+/// Stands in for `@on(Event, priority:)` on a function in `region { }`. D115 dropped `region { }`
+/// as a special block (see `manifest.calx`'s note), so there's no scope to attach a `region { }`
+/// handler to even though `@attribute` itself is real (D124); a plugin subscribes by calling
+/// `EventBus.subscribe` directly, with a plain function value as the handler: a function that
+/// captures nothing, which is all D42 lets region code have anyway, so it costs the explicit
+/// style nothing here. The host dispatches an event by calling `dispatch` once per event, in the
+/// region it happened in; this slice's `dispatch` runs the loop over priorities that the host
+/// would otherwise do once per event kind.
+module server.plugins.events
+
+/// When a subscriber runs relative to others, and whether it may still change the event's
+/// outcome (HOST_API.md "Events": "early, normal and late can change the outcome, observe runs
+/// last ... and can't change it"). This slice doesn't yet enforce that an `Observe` handler
+/// can't mutate; see `PLUGIN_HOST_DESIGN.md`.
+pub enum Priority {
+    Early
+    Normal
+    Late
+    Observe
+}
+
+/// One subscriber to an event of type `T`.
+pub struct Subscriber<T> {
+    pub plugin_id: String
+    pub priority: Priority
+    /// The handler. A plain function value, never a closure that captured region state, which
+    /// is what lets one `Subscriber` serve every region (D42).
+    pub handler: fn(mut T)
+}
+
+/// Every subscriber to one event type, kept in registration order and dispatched by priority.
+/// HOST_API.md also orders same-priority handlers "dependencies first, then by plugin ID"; this
+/// slice has no dependency graph yet and keeps registration order instead (see
+/// `PLUGIN_HOST_DESIGN.md`).
+pub struct EventBus<T> {
+    subs: List<Subscriber<T>>
+}
+
+impl<T> EventBus<T> {
+    pub fn new() -> EventBus<T> {
+        return EventBus { subs: [] }
+    }
+
+    /// Registers `handler` from `plugin_id` to run at `priority`. Stands in for
+    /// `@on(Event, priority:)`.
+    pub fn subscribe(self: mut EventBus<T>, plugin_id: String, priority: Priority, handler: fn(mut T)) {
+        self.subs.push(Subscriber { plugin_id: plugin_id, priority: priority, handler: handler })
+    }
+
+    /// Runs every subscriber over `event`, early then normal then late then observe. The host
+    /// calls this once, in the region the event happened in, at the point in its own code where
+    /// vanilla would act on the outcome.
+    pub fn dispatch(self, event: mut T) {
+        self.run(Priority.Early, event)
+        self.run(Priority.Normal, event)
+        self.run(Priority.Late, event)
+        self.run(Priority.Observe, event)
+    }
+
+    fn run(self, p: Priority, event: mut T) {
+        for s in self.subs {
+            if s.priority == p {
+                s.handler(event)
+            }
+        }
+    }
+}
+
+/// Why a player moved to a new block, for `PlayerMoveBlockEvent.cause`.
+pub enum MoveCause {
+    Walk
+    Teleport
+    Vehicle
+    Pushed
+}
+
+/// Fires once when a player enters a different block (not every small step or turn of the
+/// head), so a handler on it is cheap even on a busy server (HOST_API.md "Events", finding #10
+/// in `plugins/samples/README.md`). `player` is a `PlayerRef`, not a view, in this slice: see
+/// `data.calx` for why handles rather than views are used as the stand-in for region scoping.
+pub struct PlayerMoveBlockEvent {
+    pub player_uuid: String
+    pub from_x: i32
+    pub from_y: i32
+    pub from_z: i32
+    pub to_x: i32
+    pub to_y: i32
+    pub to_z: i32
+    pub cause: MoveCause
+    cancelled: bool
+}
+
+impl PlayerMoveBlockEvent {
+    pub fn new(player_uuid: String, from_x: i32, from_y: i32, from_z: i32, to_x: i32, to_y: i32, to_z: i32, cause: MoveCause) -> PlayerMoveBlockEvent {
+        return PlayerMoveBlockEvent {
+            player_uuid: player_uuid,
+            from_x: from_x, from_y: from_y, from_z: from_z,
+            to_x: to_x, to_y: to_y, to_z: to_z,
+            cause: cause,
+            cancelled: false,
+        }
+    }
+
+    /// Cancels the move: the host puts the player back at `from`.
+    pub fn cancel(self: mut PlayerMoveBlockEvent) {
+        self.cancelled = true
+    }
+
+    /// Un-cancels a move an earlier, lower-priority handler cancelled.
+    pub fn uncancel(self: mut PlayerMoveBlockEvent) {
+        self.cancelled = false
+    }
+
+    pub fn is_cancelled(self) -> bool {
+        return self.cancelled
+    }
+}
+
+/// A chat message, maskable without breaking its signature (D45).
+pub struct PlayerChatEvent {
+    pub player_uuid: String
+    pub message: String
+    cancelled: bool
+    /// Byte ranges of `message` masked so far, each `(start, end)`. The host converts these to
+    /// the protocol's UTF-16 positions when it applies vanilla's filter mask; this slice keeps
+    /// them as given (see `PLUGIN_HOST_DESIGN.md`).
+    masked: List<(usize, usize)>
+}
+
+impl PlayerChatEvent {
+    pub fn new(player_uuid: String, message: String) -> PlayerChatEvent {
+        return PlayerChatEvent { player_uuid: player_uuid, message: message, cancelled: false, masked: [] }
+    }
+
+    pub fn cancel(self: mut PlayerChatEvent) {
+        self.cancelled = true
+    }
+
+    pub fn is_cancelled(self) -> bool {
+        return self.cancelled
+    }
+
+    /// Masks the byte range `[start, end)` of `message` with vanilla's filter mask (`####`),
+    /// without touching the message's signature.
+    pub fn mask(self: mut PlayerChatEvent, start: usize, end: usize) {
+        self.masked.push((start, end))
+    }
+
+    pub fn masked_ranges(self) -> List<(usize, usize)> {
+        return self.masked
+    }
+}
+
+/// An item stack as an event sees it: enough to recognize a custom item and read its
+/// enchantments, without the live inventory slot behind it (HOST_API.md's "snapshot" for
+/// anything that may be elsewhere by the time the handler looks). See `items.calx`.
+pub struct ItemSnapshot {
+    pub custom_data_item: String
+    pub enchantments: List<(String, i32)>
+}
+
+impl ItemSnapshot {
+    pub fn enchantment_level(self, id: String) -> i32 {
+        for e in self.enchantments {
+            let (eid, level) = e
+            if eid == id {
+                return level
+            }
+        }
+        return 0
+    }
+}
+
+/// An entity died. `player_kill_uuid` is set when a player hurt it in the last 100 ticks,
+/// vanilla's rule for rare drops; it's a handle rather than a view because the killing blow may
+/// have come from another region (an arrow in flight). `weapon` is a snapshot for the same
+/// reason (HOST_API.md "Events", finding #7 in the samples README).
+pub struct EntityDeathEvent {
+    pub entity_kind: String
+    pub entity_uuid: String
+    pub player_kill_uuid: String?
+    pub weapon: ItemSnapshot?
+    pub drops: List<String>
+    pub xp: i32
+}
+
+impl EntityDeathEvent {
+    pub fn new(entity_kind: String, entity_uuid: String, player_kill_uuid: String?, weapon: ItemSnapshot?, xp: i32) -> EntityDeathEvent {
+        return EntityDeathEvent {
+            entity_kind: entity_kind,
+            entity_uuid: entity_uuid,
+            player_kill_uuid: player_kill_uuid,
+            weapon: weapon,
+            drops: [],
+            xp: xp,
+        }
+    }
+}
+
+/// A player finished eating or drinking an item (HOST_API.md's `ItemConsumed`). Cancelling it
+/// keeps the item and gives no food; this slice records that as a flag the host is meant to
+/// check, since there's no vanilla item pipeline here to actually stop (see
+/// `PLUGIN_HOST_DESIGN.md`).
+pub struct ItemConsumedEvent {
+    pub player_uuid: String
+    pub item: ItemSnapshot
+    cancelled: bool
+}
+
+impl ItemConsumedEvent {
+    pub fn new(player_uuid: String, item: ItemSnapshot) -> ItemConsumedEvent {
+        return ItemConsumedEvent { player_uuid: player_uuid, item: item, cancelled: false }
+    }
+
+    pub fn cancel(self: mut ItemConsumedEvent) {
+        self.cancelled = true
+    }
+
+    pub fn is_cancelled(self) -> bool {
+        return self.cancelled
+    }
+}
+
+/// A container was opened (HOST_API.md's `ContainerOpen`), used by the supply-drop sample, not
+/// ported in this slice. Kept here so the event set matches HOST_API.md's coverage table.
+pub struct ContainerOpenEvent {
+    pub player_uuid: String
+    pub block_x: i32?
+    pub block_y: i32?
+    pub block_z: i32?
+    cancelled: bool
+}
+
+impl ContainerOpenEvent {
+    pub fn cancel(self: mut ContainerOpenEvent) {
+        self.cancelled = true
+    }
+
+    pub fn is_cancelled(self) -> bool {
+        return self.cancelled
+    }
+}

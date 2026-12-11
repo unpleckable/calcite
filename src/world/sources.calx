@@ -192,7 +192,7 @@ pub fn lectern_page<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> i32 {
 /// with flags 3, the block under it told, its tick due in 2, and level event 1043 there.
 pub fn turn_lectern_page<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32, page: i32) ! Thrown {
     let pages = book_pages(lectern_tags(level, x, y, z)) ?? 0
-    let now = page.max(0).min(pages - 1)
+    let now = page.max(0).min((pages - 1).max(0))
     if now == lectern_page(level, x, y, z) {
         return
     }
@@ -717,7 +717,7 @@ fn emit_state<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L
         level.play_sound(x, y, z, "block.tripwire.attach", 0.4f32, 0.7f32)
         try post_at_block(f, mut level, "block_attach", x, y, z, none)
     } else if not attached and was_attached {
-        let pitch = 1.2f32 / (level.next_float() * 0.2f32 + 0.9f32)
+        let pitch = 1.2f32 / (level.draw_toggle_float() * 0.2f32 + 0.9f32)
         level.play_sound(x, y, z, "block.tripwire.detach", 0.4f32, pitch)
         try post_at_block(f, mut level, "block_detach", x, y, z, none)
     }

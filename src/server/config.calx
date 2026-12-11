@@ -4,6 +4,7 @@
 module server.config
 
 import java.properties.{Properties}
+import server.i18n.{Locale, config_velocity_missing_secret, normalize_setting}
 import server.properties.{boolean, int, string}
 
 /// The restart's messages' texts by default (CAL-1047): the hotbar's, which are said only where
@@ -47,6 +48,11 @@ pub struct CalciteConfig {
     /// uptime, with the line commands are typed on beside it. It's drawn only on a terminal: in a
     /// file, a pipe or a hosting panel's console it's the plain log. Any other value is `off`.
     pub console_dashboard: String
+    /// `language`, default `auto`: language for Calcite's commands, in-game messages, and
+    /// Calcite-styled console UI (`auto`, `en`, `zh`, `ja`, `es`, `pt`, or a standard locale tag
+    /// such as `zh-CN` or `pt-BR`). `auto` follows each player's Minecraft client language in game
+    /// and the terminal's system locale on interactive consoles (falling back to English).
+    pub language: String
     /// `hot-restart`, default `true`: whether `restart`, the console's and an op's, and SIGUSR2
     /// hand the players to the new process, which carries their connections on, so they stay in
     /// the game (CAL-909). Off, or where the players can't be handed over, they're sent to it by
@@ -180,6 +186,35 @@ pub struct CalciteConfig {
     /// `rescue-journal-max-mb`, default 256: the size in MiB past which a journal is compacted to
     /// each file's and chunk's last record, from 16 to 65,536.
     pub rescue_journal_max_mb: i32
+    /// `heartbeat`, default `true`: whether the server sends a minimal anonymous ping containing
+    /// only a random per-install UUID (`cache/heartbeat-id`) to https://calcitemc.com/api/heartbeat
+    /// once per hour (first after 3 minutes of uptime) to count active Calcite servers, with zero
+    /// metrics and no IP logging (CAL-1530). Set `heartbeat=false` to disable.
+    pub heartbeat: bool
+    /// `auto-update`, default `check`: `off`, `check`, or `apply`. `check` logs when a newer
+    /// Calcite build is available for the current Minecraft version; `apply` automatically
+    /// downloads, verifies SHA-256 against GitHub Releases, swaps the binary, and hot-restarts
+    /// without kicking players (CAL-1544).
+    pub auto_update: String
+    /// `auto-update-when`, default `anytime`: `anytime` or `empty`. Controls whether
+    /// `auto-update=apply` hot-restarts as soon as the new build is verified, or waits until 0
+    /// players are online.
+    pub auto_update_when: String
+    /// `auto-upgrade`, default `false`: whether to automatically upgrade across Minecraft versions
+    /// (always off by default because cross-version upgrades disconnect players and upgrade world
+    /// saves; use the `upgrade` command instead, CAL-1545).
+    pub auto_upgrade: bool
+    /// `profile-upload`, default `true`: whether `/profile stop` uploads profiles to `profile-url`
+    /// (private delete-on-close by default, or 24-hour shareable with `--share`; disabled during
+    /// replays, CAL-1546).
+    pub profile_upload: bool
+    /// `profile-url`, default `https://calcitemc.com`: base URL for uploading and viewing
+    /// profiles from `/profile` (CAL-1546).
+    pub profile_url: String
+    /// `profile-spike-ms`, default 50: tick duration in milliseconds at or above which the
+    /// always-on flight recorder captures an automatic lag spike autopsy, from 10 to 60000
+    /// (CAL-1546).
+    pub profile_spike_ms: i32
 }
 
 /// `crash-message-back`'s and `crash-loop-message`'s defaults (CAL-1038).
@@ -289,6 +324,23 @@ fn console_style(p: Properties) -> String {
     return if style == "calcite" or style == "vanilla" { style } else { String("auto") }
 }
 
+// `auto-update`: `off`, `check`, or `apply` (`check` by default).
+fn auto_update(p: Properties) -> String {
+    let mode = string(p, "auto-update", "check")
+    return if mode == "off" or mode == "apply" { mode } else { String("check") }
+}
+
+// `auto-update-when`: `anytime` or `empty` (`anytime` by default).
+fn auto_update_when(p: Properties) -> String {
+    let when = string(p, "auto-update-when", "anytime")
+    return if when == "empty" { when } else { String("anytime") }
+}
+
+// `language`: `auto` or a normalized locale code (`en`, `zh`, `ja`, `es`, `pt`).
+fn language_setting(p: Properties) -> String {
+    return normalize_setting(string(p, "language", "auto"))
+}
+
 // `n`, at least `least` and at most `most`.
 fn within(n: i32, least: i32, most: i32) -> i32 {
     return if n < least { least } else if n > most { most } else { n }
@@ -310,6 +362,7 @@ impl CalciteConfig {
             restart_transfer_address: string(p, "restart-transfer-address", ""),
             console_style: console_style(p),
             console_dashboard: console_dashboard(p),
+            language: language_setting(p),
             hot_restart: boolean(p, "hot-restart", true),
             restart_binary: string(p, "restart-binary", ""),
             restart_into_from_rcon: boolean(p, "restart-into-from-rcon", false),
@@ -343,13 +396,25 @@ impl CalciteConfig {
             rescue_journal: boolean(p, "rescue-journal", true),
             rescue_interval_ticks: within(int(p, "rescue-interval-ticks", 5), 1, 1200),
             rescue_journal_max_mb: within(int(p, "rescue-journal-max-mb", 256), 16, 65536),
+            heartbeat: boolean(p, "heartbeat", true),
+            auto_update: auto_update(p),
+            auto_update_when: auto_update_when(p),
+            auto_upgrade: boolean(p, "auto-upgrade", false),
+            profile_upload: boolean(p, "profile-upload", true),
+            profile_url: string(p, "profile-url", "https://calcitemc.com"),
+            profile_spike_ms: within(int(p, "profile-spike-ms", 50), 10, 60000),
         }
     }
 
     /// What's wrong with the settings, which stops the server, or `none`.
     pub fn problem(self) -> String? {
+        return self.problem_in(Locale.En)
+    }
+
+    /// What's wrong with the settings in `loc`, or `none`.
+    pub fn problem_in(self, loc: Locale) -> String? {
         if self.velocity_forwarding and self.velocity_secret.is_empty() {
-            return some(String("velocity-forwarding is on in calcite.properties, but velocity-secret is empty: set it to the text of Velocity's forwarding.secret"))
+            return some(config_velocity_missing_secret(loc))
         }
         return none
     }
@@ -382,6 +447,10 @@ pub fn default_text() -> String {
     out.push_str("# server is doing: TPS, MSPT, players, RAM, CPU, chunks and uptime. Commands are typed\n")
     out.push_str("# beside it. It's drawn only on a terminal, never in a file, a pipe or a hosting panel.\n")
     out.push_str("console-dashboard=off\n")
+    out.push_str("# language: auto, en, zh, ja, es, or pt (standard tags like zh-CN and pt-BR also work).\n")
+    out.push_str("# auto follows each player's Minecraft client language in game and the terminal's system\n")
+    out.push_str("# locale on interactive consoles. logs/latest.log always stays in vanilla's format.\n")
+    out.push_str("language=auto\n")
     out.push_str("# hot-restart: restart keeps the players connected, handing them to the new process. false sends\n")
     out.push_str("# them to it by transfer instead, and they join again. Hot restarts need Linux or macOS.\n")
     out.push_str("hot-restart=true\n")
@@ -468,5 +537,26 @@ pub fn default_text() -> String {
     out.push_str("rescue-interval-ticks=5\n")
     out.push_str("# rescue-journal-max-mb: the MiB past which the journal is compacted, from 16 to 65536.\n")
     out.push_str("rescue-journal-max-mb=256\n")
+    out.push_str("# heartbeat: send a minimal hourly ping with only a random install UUID (cache/heartbeat-id)\n")
+    out.push_str("# to https://calcitemc.com/api/heartbeat so active server count can be tracked with zero\n")
+    out.push_str("# metrics and no IP logging. First ping is after 3 minutes of uptime. Set false to disable.\n")
+    out.push_str("heartbeat=true\n")
+    out.push_str("# auto-update: off, check, or apply. check logs when a newer build for the same Minecraft\n")
+    out.push_str("# version is out; apply downloads, verifies SHA-256 against GitHub Releases, and hot-restarts.\n")
+    out.push_str("auto-update=check\n")
+    out.push_str("# auto-update-when: anytime or empty. Whether auto-update=apply hot-restarts right away or\n")
+    out.push_str("# waits until 0 players are online.\n")
+    out.push_str("auto-update-when=anytime\n")
+    out.push_str("# auto-upgrade: automatically upgrade to newer Minecraft versions (default false; cross-version\n")
+    out.push_str("# upgrades kick players and upgrade world saves, so use the 'upgrade' command instead).\n")
+    out.push_str("auto-upgrade=false\n")
+    out.push_str("# profile-upload: upload completed /profile captures to profile-url (private delete-on-close\n")
+    out.push_str("# by default, or 24h shareable with --share). Set false to save locally only.\n")
+    out.push_str("profile-upload=true\n")
+    out.push_str("# profile-url: base URL of the Calcite profile viewer used by /profile.\n")
+    out.push_str("profile-url=https://calcitemc.com\n")
+    out.push_str("# profile-spike-ms: tick duration in ms at or above which the always-on flight recorder\n")
+    out.push_str("# captures an automatic lag spike autopsy, from 10 to 60000.\n")
+    out.push_str("profile-spike-ms=50\n")
     return out
 }

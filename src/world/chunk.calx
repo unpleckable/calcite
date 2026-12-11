@@ -4,7 +4,8 @@
 module world.chunk
 
 import protocol.play.{ChunkData, Heightmap as SentHeightmap}
-import std.palette.{BitStorage, PalettedContainer, Strategy}
+import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
+import world.biome_palette.{BiomeContainer}
 import world.block_facts.{poi_states}
 import world.block_flags.{AIR, FLUID, FLUID_RANDOMLY_TICKING, LIGHT_EMISSION_SHIFT, RANDOMLY_TICKING, state_flags}
 import world.blocks.{first_states}
@@ -31,14 +32,22 @@ const HEIGHTMAP_SHIFT: i32 = 24
 // The bit in a state's entry for a state that's a point of interest, `PoiTypes.hasPoi` (CAL-160).
 const POI: u32 = 1073741824
 
+struct BlockStatesData {
+    // Each state's flags, with a bit for each heightmap that counts it from HEIGHTMAP_SHIFT up.
+    entries: List<u32>
+    firsts: List<u32>
+    biomes: u32
+    // Canonical shared all-air single-biome sections (1 per biome ID), shared across all sky
+    // sections of all loaded chunks so ~50,000 identical sky sections at view-distance 32 take
+    // ~16 KB total instead of ~100+ MB of duplicated `Section`/`PalettedContainer`/`BiomeContainer`.
+    empty_sections: List<Shared<Section>>
+}
+
 /// What chunks need to know of each block state: its flags (`world.block_flags`), and which
 /// heightmaps count it, which depends on the data pack's block tags. It's built once, when the
 /// registries are loaded.
 pub struct BlockStates {
-    // Each state's flags, with a bit for each heightmap that counts it from HEIGHTMAP_SHIFT up.
-    entries: List<u32>
-    firsts: List<u32>
-    biome_count: u32
+    data: Shared<BlockStatesData>
 }
 
 impl BlockStates {
@@ -78,40 +87,51 @@ impl BlockStates {
         let firsts = first_states()
         mark(mut flags, firsts, motion, heightmap_bit(OCEAN_FLOOR_WG) | heightmap_bit(OCEAN_FLOOR) | heightmap_bit(MOTION_BLOCKING))
         mark(mut flags, firsts, motion_no_leaves, heightmap_bit(MOTION_BLOCKING_NO_LEAVES))
-        return BlockStates { entries: flags, firsts: firsts, biome_count: biomes }
+        let strategy = Strategy.block_states(u32.wrap(flags.len()))
+        var empty_sections = List<Shared<Section>>()
+        empty_sections.reserve(usize(biomes))
+        for b in 0u32..biomes {
+            empty_sections.push(Shared(Section.from_counted(PalettedContainer.new(AIR_STATE, strategy), BiomeContainer.new(b, biomes), 0, 0, 0, 0, 0, 0)))
+        }
+        return BlockStates { data: Shared(BlockStatesData { entries: flags, firsts: firsts, biomes: biomes, empty_sections: empty_sections }) }
     }
 
     /// How many block states there are.
     pub fn len(self) -> u32 {
-        return u32.wrap(self.entries.len())
+        return u32.wrap(self.data.value.entries.len())
     }
 
     /// The state's flags, as `world.block_flags` names them. Panics past the last state.
     @track_caller
     pub fn flags(self, state: u32) -> u32 {
-        return self.entries[usize(state)] & ((1u32 << HEIGHTMAP_SHIFT) - 1)
+        return self.data.value.entries[usize(state)] & ((1u32 << HEIGHTMAP_SHIFT) - 1)
     }
 
     /// Whether the state is air, cave air or void air: `isAir`.
     @track_caller
     pub fn is_air(self, state: u32) -> bool {
-        return self.entries[usize(state)] & AIR != 0
+        return self.data.value.entries[usize(state)] & AIR != 0
     }
 
     /// Whether heightmap `kind` counts the state.
     @track_caller
     pub fn counts_in(self, kind: i32, state: u32) -> bool {
-        return self.entries[usize(state)] & heightmap_bit(kind) != 0
+        return self.data.value.entries[usize(state)] & heightmap_bit(kind) != 0
     }
 
     /// Raw packed flags + heightmap bits entry for `state`.
     pub fn entry(self, state: u32) -> u32 {
-        return self.entries[usize(state)]
+        return self.data.value.entries[usize(state)]
+    }
+
+    /// True if `state` is a point-of-interest block state.
+    pub fn is_poi(self, state: u32) -> bool {
+        return self.data.value.entries[usize(state)] & POI != 0
     }
 
     /// Raw pointer to packed state flags entries for unchecked hot loops.
     pub unsafe fn entries_ptr(self) -> *const u32 {
-        unsafe { return self.entries.as_ptr() }
+        unsafe { return self.data.value.entries.as_ptr() }
     }
 
     /// Computes `(non_empty, ticking, fluid, ticking_fluid, light, poi)` counts for a section
@@ -128,7 +148,7 @@ impl BlockStates {
             if n == 0 {
                 continue
             }
-            let flags = self.entries[usize(palette[p])]
+            let flags = self.data.value.entries[usize(palette[p])]
             if flags & AIR != 0 {
                 continue
             }
@@ -160,10 +180,10 @@ impl BlockStates {
         }
         // The last block whose first state isn't past `state`.
         var low: usize = 0
-        var high = self.firsts.len()
+        var high = self.data.value.firsts.len()
         while high - low > 1 {
             let mid = (low + high) / 2
-            if self.firsts[mid] <= state {
+            if self.data.value.firsts[mid] <= state {
                 low = mid
             } else {
                 high = mid
@@ -172,13 +192,27 @@ impl BlockStates {
         return u32.wrap(low)
     }
 
-    /// How a section holds its block states and its biomes.
+    /// How a section holds its block states and its 4 × 4 × 4 ProtoChunk noise biomes, and how
+    /// many biomes the registry has (for 16 × 16 × 16 `BiomeContainer`).
     pub fn block_strategy(self) -> Strategy {
         return Strategy.block_states(self.len())
     }
 
-    pub fn biome_strategy(self) -> Strategy {
-        return Strategy.biomes(self.biome_count)
+    pub fn noise_biome_strategy(self) -> Strategy {
+        return Strategy.biomes(self.data.value.biomes)
+    }
+
+    pub fn biome_count(self) -> u32 {
+        return self.data.value.biomes
+    }
+
+    /// Canonical shared all-air section filled uniformly with `biome`.
+    pub fn empty_section(self, biome: u32) -> Shared<Section> {
+        let idx = usize(biome)
+        if idx < self.data.value.empty_sections.len() {
+            return self.data.value.empty_sections[idx].copy()
+        }
+        return Shared(Section.from_counted(PalettedContainer.new(AIR_STATE, self.block_strategy()), BiomeContainer.new(biome, self.data.value.biomes), 0, 0, 0, 0, 0, 0))
     }
 }
 
@@ -211,15 +245,16 @@ fn mark(flags: mut List<u32>, firsts: List<u32>, blocks: List<i32>, bits: u32) {
     }
 }
 
-/// 16 × 16 × 16 blocks of a chunk, as vanilla's `LevelChunkSection`: their states and the
-/// biomes of each 4 × 4 × 4, in paletted containers, and how many blocks aren't air, how many
-/// of those take random ticks, how many hold a fluid and how many of those take random ticks.
-/// It counts the blocks that give light too, which vanilla doesn't, so light needn't look for
-/// them in a section with none, and the points of interest, so a chunk's needn't be looked for
-/// in a section with none as it loads (CAL-160).
+/// 16 × 16 × 16 blocks of a chunk, as vanilla's `LevelChunkSection`: their states and per-block
+/// 16 × 16 × 16 biomes in paletted containers (plus optional 4 × 4 × 4 `noise_biomes` on
+/// ProtoChunks), and how many blocks aren't air, how many of those take random ticks, how many
+/// hold a fluid and how many of those take random ticks. It counts the blocks that give light too,
+/// which vanilla doesn't, so light needn't look for them in a section with none, and the points of
+/// interest, so a chunk's needn't be looked for in a section with none as it loads (CAL-160).
 pub struct Section {
     block_container: PalettedContainer
-    biome_container: PalettedContainer
+    biome_container: BiomeContainer
+    noise_biome_container: PalettedContainer? = none
     non_empty_count: i32
     ticking_count: i32
     fluid_count: i32
@@ -231,24 +266,27 @@ pub struct Section {
 impl Section {
     /// A section of air, with `biome` everywhere.
     pub fn new(table: BlockStates, biome: u32) -> Section {
-        return Section { block_container: PalettedContainer.new(AIR_STATE, table.block_strategy()), biome_container: PalettedContainer.new(biome, table.biome_strategy()), non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
+        return Section { block_container: PalettedContainer.new(AIR_STATE, table.block_strategy()), biome_container: BiomeContainer.new(biome, table.biome_count()), non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
     }
 
     /// A section of the given containers, counted as `recalcBlockCounts` counts them.
-    pub fn from(table: BlockStates, states: own PalettedContainer, biomes: own PalettedContainer) -> Section {
+    pub fn from(table: BlockStates, states: own PalettedContainer, biomes: own BiomeContainer) -> Section {
         var s = Section { block_container: states, biome_container: biomes, non_empty_count: 0, ticking_count: 0, fluid_count: 0, ticking_fluid_count: 0 }
         s.recount(table)
         return s
     }
 
     /// A section of the given containers with precomputed counts.
-    pub fn from_counted(states: own PalettedContainer, biomes: own PalettedContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32) -> Section {
+    pub fn from_counted(states: own PalettedContainer, biomes: own BiomeContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32) -> Section {
         return Section { block_container: states, biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi }
     }
 
     /// The state at `x`, `y`, `z`, each from 0 to 15.
     @track_caller
     pub fn block(self, x: i32, y: i32, z: i32) -> u32 {
+        if self.block_container.bits() == 0 {
+            return self.block_container.get_at(0)
+        }
         return self.block_container.get(x, y, z)
     }
 
@@ -298,7 +336,7 @@ impl Section {
         }
     }
 
-    /// The biome at `x`, `y`, `z`, in quarters of the section, each from 0 to 3.
+    /// The biome at `(x, y, z)`, each from 0 to 15.
     @track_caller
     pub fn biome(self, x: i32, y: i32, z: i32) -> u32 {
         return self.biome_container.get(x, y, z)
@@ -309,9 +347,35 @@ impl Section {
         self.biome_container.set(x, y, z, biome)
     }
 
+    /// Optional 4 × 4 × 4 ProtoChunk noise biomes for this section.
+    pub fn noise_biomes(self) -> PalettedContainer? {
+        return self.noise_biome_container.copy()
+    }
+
+    pub fn set_noise_biomes(mut self, nb: own PalettedContainer?) {
+        self.noise_biome_container = nb
+    }
+
     /// Whether every block is air, cave air or void air: `hasOnlyAir`.
     pub fn only_air(self) -> bool {
         return self.non_empty_count == 0
+    }
+
+    /// Whether every block is uniformly `minecraft:air` (`AIR_STATE`), excluding `cave_air`/`void_air`.
+    pub fn only_uniform_air(self) -> bool {
+        return self.non_empty_count == 0 and self.block_container.bits() == 0 and self.block_container.get_at(0) == AIR_STATE
+    }
+
+    pub fn biomes_bits(self) -> i32 {
+        return self.biome_container.bits()
+    }
+
+    pub fn biome_at_0(self) -> u32 {
+        return self.biome_container.get_at(0)
+    }
+
+    pub fn has_noise_biomes(self) -> bool {
+        return self.noise_biome_container != none
     }
 
     /// Whether a block in it gives light.
@@ -365,7 +429,7 @@ impl Section {
         return self.block_container.copy()
     }
 
-    pub fn biomes(self) -> PalettedContainer {
+    pub fn biomes(self) -> BiomeContainer {
         return self.biome_container.copy()
     }
 
@@ -417,6 +481,10 @@ pub struct Chunk {
     // The `_WG` heightmaps it holds as a chunk in the world, a bit each as `heightmap_bit` gives
     // it: those a height query primed, or its save held (CAL-912).
     held_wg: u32 = 0
+    // Optional disk-packed block sections cached during generation for `swap_body` diffing and
+    // first disk save; dropped via `without_packed()`/`clear_packed()` once saved so loaded chunks
+    // don't hold duplicate block storage in RAM.
+    packed: Shared<List<Shared<Packed>?>>? = none
 }
 
 impl Chunk {
@@ -466,6 +534,64 @@ impl Chunk {
         return Chunk { bottom: min_y, place: place, mine: sections, kept: kept, heightmaps: heightmaps }
     }
 
+    /// A chunk constructed from owned sections (`some`) and canonical shared all-air single-biome
+    /// sections (`none`, indexed by `empty_biomes[i]`).
+    @track_caller
+    pub fn of_with_empty(min_y: i32, sections: own List<Section?>, empty_biomes: List<u32>, table: BlockStates) -> Chunk {
+        let n = sections.len()
+        if n == 0 or min_y & 15 != 0 {
+            panic("a chunk needs a section or more from a multiple of 16, not {n} from {min_y}")
+        }
+        if n > 254 {
+            panic("a chunk has 254 sections at most, not {n}")
+        }
+        var mine = List<Section>()
+        var kept = List<Shared<Section>?>()
+        var place = List<u8>()
+        kept.reserve(n)
+        place.reserve(n)
+        var rev = List<Section?>()
+        var src = sections
+        while let s = src.pop() {
+            rev.push(s)
+        }
+        var idx: usize = 0
+        while let s = rev.pop() {
+            match s {
+                some(sec) => {
+                    place.push(u8.wrap(mine.len()))
+                    mine.push(sec)
+                    kept.push(none)
+                },
+                none => {
+                    place.push(SHARED)
+                    kept.push(some(table.empty_section(empty_biomes[idx])))
+                },
+            }
+            idx += 1
+        }
+        return Chunk.of_mixed(min_y, mine, kept, place)
+    }
+    @track_caller
+    pub fn of_mixed(min_y: i32, mine: own List<Section>, kept: own List<Shared<Section>?>, place: own List<u8>) -> Chunk {
+        if place.is_empty() or min_y & 15 != 0 {
+            panic("a chunk needs a section or more from a multiple of 16, not {place.len()} from {min_y}")
+        }
+        if place.len() > 254 {
+            panic("a chunk has 254 sections at most, not {place.len()}")
+        }
+        let height = i32.wrap(place.len()) * 16
+        var bits = 0
+        while (1 << bits) < height + 1 {
+            bits += 1
+        }
+        var heightmaps = List<BitStorage>()
+        for _ in 0..HEIGHTMAP_KINDS {
+            heightmaps.push(BitStorage.new(bits, 256))
+        }
+        return Chunk { bottom: min_y, place: place, mine: mine, kept: kept, heightmaps: heightmaps }
+    }
+
     /// Shares every section the chunk owns, so its copies, and theirs, hold each section once
     /// till a block's set in it (D331).
     pub fn share(mut self) {
@@ -503,45 +629,67 @@ impl Chunk {
         return o
     }
 
-    /// Each section's biomes set again as `FillBiomeCommand` sets them (CAL-165), through
-    /// `fillBiomesFromNoise`: the section's made again, `recreate`, and each of its quarts set, x,
-    /// then y, then z fastest, to `biome` where the quart's corner in blocks, in the chunk `cx`,
-    /// `cz`, is inside the box from `min` to `max` and `takes` has its old one, else to the old one
-    /// again. How many quarts it set to `biome` that weren't.
+    /// Each section's 16 × 16 × 16 biomes set again as `FillBiomeCommand` sets them (CAL-165),
+    /// through `BiomeResolver.fillSection`: for each block `(x, y, z)` in `(y, z, x)` order,
+    /// replaced with `biome` if inside `[min..=max]` and `takes` allows its previous biome.
+    /// Returns how many blocks changed to a different biome.
     pub fn fill_biomes(mut self, cx: i32, cz: i32, min: (i32, i32, i32), max: (i32, i32, i32), biome: u32, takes: List<bool>) -> i32 {
         let (x0, y0, z0) = min
         let (x1, y1, z1) = max
         var changed = 0
         for i in 0usize..self.place.len() {
-            let o = self.owned(i)
-            var fresh = self.mine[o].biome_container.recreate()
             let base = self.bottom + i32.wrap(i) * 16
-            for qx in 0..4 {
-                for qy in 0..4 {
-                    for qz in 0..4 {
-                        let was = self.mine[o].biome_container.get(qx, qy, qz)
-                        let bx = cx * 16 + qx * 4
-                        let by = base + qy * 4
-                        let bz = cz * 16 + qz * 4
+            if base + 15 < y0 or base > y1 {
+                continue
+            }
+            let o = self.owned(i)
+            let old = self.mine[o].biome_container.copy()
+            let first = old.recreate().get_at(0)
+            var values = List<u32>()
+            values.reserve(4096)
+            for ly in 0..16 {
+                let by = base + ly
+                for lz in 0..16 {
+                    let bz = cz * 16 + lz
+                    for lx in 0..16 {
+                        let bx = cx * 16 + lx
+                        let was = old.get(lx, ly, lz)
                         let inside = bx >= x0 and bx <= x1 and by >= y0 and by <= y1 and bz >= z0 and bz <= z1
                         if inside and usize(was) < takes.len() and takes[usize(was)] {
                             if was != biome {
                                 changed += 1
                             }
-                            fresh.set(qx, qy, qz, biome)
+                            values.push(biome)
                         } else {
-                            fresh.set(qx, qy, qz, was)
+                            values.push(was)
                         }
                     }
                 }
             }
-            self.mine[o].biome_container = fresh
+            self.mine[o].biome_container = BiomeContainer.from_values(first, old.registry_size(), values)
         }
         return changed
     }
 
-    /// The biome of the quart `qx`, `qy`, `qz`, `x` and `z` in quarts of the chunk from 0 to 3,
-    /// as `ChunkAccess.getNoiseBiome` gives it: its height clamped to the chunk's (D317).
+    /// The biome at block `(x, y, z)` (`x` and `z` in `0..15`, `y` clamped to the chunk's height),
+    /// matching Vanilla 26.4 `ChunkAccess.getBiome`.
+    pub fn biome_at(self, x: i32, y: i32, z: i32) -> u32 {
+        let high = self.bottom + i32.wrap(self.place.len()) * 16 - 1
+        let cy = if y < self.bottom { self.bottom } else if y > high { high } else { y }
+        let section = usize.wrap((cy - self.bottom) >> 4)
+        let p = self.place[section]
+        if p != SHARED {
+            return self.mine[usize(p)].biome(x & 15, cy & 15, z & 15)
+        }
+        return match self.kept[section] {
+            some(s) => s.value.biome(x & 15, cy & 15, z & 15),
+            none => panic("section {section} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// The noise biome of the quart `(qx, qy, qz)` (`qx` and `qz` in `0..3`, `qy` clamped):
+    /// reads ProtoChunk `noise_biomes` if present, otherwise samples the 16 × 16 × 16 biome at
+    /// `(qx * 4 + 2, (qy & 3) * 4 + 2, qz * 4 + 2)` matching Vanilla 26.4 `BlendingData`.
     pub fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> u32 {
         let low = self.bottom >> 2
         let high = low + i32.wrap(self.place.len()) * 4 - 1
@@ -549,10 +697,19 @@ impl Chunk {
         let section = usize.wrap((y >> 2) - (self.bottom >> 4))
         let p = self.place[section]
         if p != SHARED {
-            return self.mine[usize(p)].biome(qx, y & 3, qz)
+            if let nb = self.mine[usize(p)].noise_biome_container {
+                return nb.get(qx & 3, y & 3, qz & 3)
+            }
+            return self.mine[usize(p)].biome((qx & 3) * 4 + 2, (y & 3) * 4 + 2, (qz & 3) * 4 + 2)
         }
         return match self.kept[section] {
-            some(s) => s.value.biome(qx, y & 3, qz),
+            some(s) => {
+                if let nb = s.value.noise_biome_container {
+                    nb.get(qx & 3, y & 3, qz & 3)
+                } else {
+                    s.value.biome((qx & 3) * 4 + 2, (y & 3) * 4 + 2, (qz & 3) * 4 + 2)
+                }
+            },
             none => panic("section {section} is neither a chunk's own nor shared"),
         }
     }
@@ -608,16 +765,53 @@ impl Chunk {
         }
     }
 
-    /// The biomes of the section at `index`, from the bottom, as `section(index).biomes()`
+    /// Attaches disk-packed section caches to this chunk.
+    pub fn set_packed(mut self, list: own List<Shared<Packed>?>) {
+        self.packed = some(Shared(list))
+    }
+
+    /// Drops cached disk-packed section copies without touching shared `Section`s.
+    pub fn clear_packed(mut self) {
+        self.packed = none
+    }
+
+    /// Shallow copy of this chunk (ref-bumping all shared sections) with `packed` cleared.
+    pub fn without_packed(self) -> Chunk {
+        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), held_wg: self.held_wg, packed: none }
+    }
+
+    pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
+        if let pk = self.packed {
+            if index < pk.value.len() {
+                return pk.value[index].copy()
+            }
+        }
+        return none
+    }
+
+    /// The 16 × 16 × 16 biomes of the section at `index`, from the bottom, as `section(index).biomes()`
     /// gives them, without copying its block states too.
     @track_caller
-    pub fn section_biomes(self, index: usize) -> PalettedContainer {
+    pub fn section_biomes(self, index: usize) -> BiomeContainer {
         let p = self.place[index]
         if p != SHARED {
             return self.mine[usize(p)].biomes()
         }
         return match self.kept[index] {
             some(s) => s.value.biomes(),
+            none => panic("section {index} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// Optional 4 × 4 × 4 ProtoChunk noise biomes of the section at `index`.
+    @track_caller
+    pub fn section_noise_biomes(self, index: usize) -> PalettedContainer? {
+        let p = self.place[index]
+        if p != SHARED {
+            return self.mine[usize(p)].noise_biomes()
+        }
+        return match self.kept[index] {
+            some(s) => s.value.noise_biomes(),
             none => panic("section {index} is neither a chunk's own nor shared"),
         }
     }
@@ -635,6 +829,40 @@ impl Chunk {
         return match self.kept[index] {
             some(s) => section_unpack(s.value, mut wire, mut out),
             none => panic("section {index} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// Appends `(idx, old_state, fresh_state)` to `out` for every block `idx` in `0..4096` where
+    /// `self`'s section `index` differs from `other`'s section `index`, matching `Chunk.block`.
+    @track_caller
+    pub fn diff_section_states(self, other: Chunk, index: usize, wire_a: mut List<u8>, wire_b: mut List<u8>, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32, u32)>) {
+        let pa = self.place[index]
+        let pb = other.place[index]
+        let pk_a = self.section_packed_blocks(index)
+        let pk_b = other.section_packed_blocks(index)
+        if pa != SHARED {
+            if pb != SHARED {
+                section_diff_states(self.mine[usize(pa)], other.mine[usize(pb)], pk_a, pk_b, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out)
+            } else {
+                match other.kept[index] {
+                    some(sb) => section_diff_states(self.mine[usize(pa)], sb.value, pk_a, pk_b, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out),
+                    none => panic("section {index} is neither a chunk's own nor shared"),
+                }
+            }
+        } else {
+            match self.kept[index] {
+                some(sa) => {
+                    if pb != SHARED {
+                        section_diff_states(sa.value, other.mine[usize(pb)], pk_a, pk_b, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out)
+                    } else {
+                        match other.kept[index] {
+                            some(sb) => section_diff_states(sa.value, sb.value, pk_a, pk_b, mut wire_a, mut wire_b, mut vals_a, mut vals_b, mut out),
+                            none => panic("section {index} is neither a chunk's own nor shared"),
+                        }
+                    }
+                },
+                none => panic("section {index} is neither a chunk's own nor shared"),
+            }
         }
     }
 
@@ -727,6 +955,27 @@ impl Chunk {
         }
     }
 
+    /// Bitmask of sections `0..min(section_count, 64)` that have a random-ticking block or fluid.
+    pub fn ticking_mask(self) -> u64 {
+        var mask = 0u64
+        let n = self.place.len().min(64usize)
+        for i in 0..n {
+            let p = self.place[i]
+            let ticks = if p != SHARED {
+                self.mine[usize(p)].ticking() > 0 or self.mine[usize(p)].ticking_fluids() > 0
+            } else {
+                match self.kept[i] {
+                    some(s) => s.value.ticking() > 0 or s.value.ticking_fluids() > 0,
+                    none => false,
+                }
+            }
+            if ticks {
+                mask |= 1u64 << u64(i)
+            }
+        }
+        return mask
+    }
+
     /// Whether the section at `index`, from the bottom, has a block or fluid that ticks at
     /// random, `isRandomlyTicking`, without the copy `section` makes (D318).
     @track_caller
@@ -804,6 +1053,33 @@ impl Chunk {
         return usize.wrap(i)
     }
 
+    /// Moves any chunk-owned (`mine`) sections into `kept` as `Shared<Section>` so subsequent
+    /// `Chunk.copy()` snapshots ref-count bump all 24 sections in O(1) without deep-copying
+    /// `PalettedContainer`s. Future `set_block` calls copy-on-write any modified section as usual.
+    pub fn share_own(mut self) {
+        if self.mine.is_empty() {
+            return
+        }
+        // Build reverse map from mine index -> section index so we can `pop()` each `Section`
+        // out of `self.mine` by value with zero copies.
+        let sentinel = self.kept.len()
+        var mine_to_sec: List<usize> = [sentinel; self.mine.len()]
+        for idx in 0..self.place.len() {
+            let p = self.place[idx]
+            if p != SHARED {
+                mine_to_sec[usize(p)] = idx
+                self.place[idx] = SHARED
+            }
+        }
+        while let sec = self.mine.pop() {
+            let m = self.mine.len()
+            let idx = mine_to_sec[m]
+            if idx < self.kept.len() {
+                self.kept[idx] = some(Shared(sec))
+            }
+        }
+    }
+
     /// The state at `x`, `y`, `z`, as `LevelChunk.getBlockState`: air outside the chunk, and in
     /// a section of only air, where cave and void air read as air too.
     @track_caller
@@ -851,6 +1127,7 @@ impl Chunk {
         if old == state {
             return none
         }
+        self.packed = none
         for kind in [MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE] {
             _ = self.update_heightmap(table, kind, x, y, z, state)
         }
@@ -967,7 +1244,7 @@ impl Chunk {
                 if single >= 0 {
                     let state = u32.wrap(single)
                     if state != AIR_STATE {
-                        let bits = table.entries[usize(state)]
+                        let bits = table.data.value.entries[usize(state)]
                         if (bits & all) != 0 {
                             let h = u32.wrap(sec_base + 16 - self.bottom)
                             for col in 0..256usize {
@@ -995,7 +1272,7 @@ impl Chunk {
                 } else {
                     unsafe {
                         let vp = vals.as_ptr()
-                        let ep = table.entries.as_ptr()
+                        let ep = table.data.value.entries.as_ptr()
                         for col in 0..256usize {
                             var rem = left[col]
                             if rem == 0 {
@@ -1040,7 +1317,7 @@ impl Chunk {
         let m_mb = heightmap_bit(MOTION_BLOCKING)
         let m_mn = heightmap_bit(MOTION_BLOCKING_NO_LEAVES)
         let want = m_ws | m_of | m_mb | m_mn
-        if (table.entries[usize(AIR_STATE)] & want) != 0 {
+        if (table.data.value.entries[usize(AIR_STATE)] & want) != 0 {
             self.prime_heightmaps(table, [WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES])
             return
         }
@@ -1060,7 +1337,7 @@ impl Chunk {
         let idx_mn = usize.wrap(MOTION_BLOCKING_NO_LEAVES)
         unsafe {
             let sp = states.as_ptr()
-            let ep = table.entries.as_ptr()
+            let ep = table.data.value.entries.as_ptr()
             for col in 0..256usize {
                 var rem = want
                 var y = max_y
@@ -1159,6 +1436,7 @@ impl Chunk {
             heightmaps.push(SentHeightmap { kind: kind, data: self.heightmap_longs(kind) })
         }
         var sections = List<u8>()
+        sections.reserve(self.place.len() * 1024usize)
         for i in 0..self.place.len() {
             let p = self.place[i]
             if p != SHARED {
@@ -1218,6 +1496,260 @@ unsafe fn read_be_u64(ptr: *const u8, off: usize) -> u64 {
         let b6 = u64(ptr.add(off + 6).read()) << 8
         let b7 = u64(ptr.add(off + 7).read())
         return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+    }
+}
+
+fn diff_packed_states(a: Packed, b: Packed, out: mut List<(i32, u32, u32)>) -> bool {
+    let pal_a_len = a.palette.len()
+    let pal_b_len = b.palette.len()
+    if pal_a_len == 0usize or pal_b_len == 0usize or pal_a_len > 256usize or pal_b_len > 256usize {
+        return false
+    }
+    let ba: i32 = if pal_a_len <= 1usize { 0 } else if pal_a_len <= 16usize { 4 } else if pal_a_len <= 32usize { 5 } else if pal_a_len <= 64usize { 6 } else if pal_a_len <= 128usize { 7 } else { 8 }
+    let bb: i32 = if pal_b_len <= 1usize { 0 } else if pal_b_len <= 16usize { 4 } else if pal_b_len <= 32usize { 5 } else if pal_b_len <= 64usize { 6 } else if pal_b_len <= 128usize { 7 } else { 8 }
+    if ba == 0 and bb == 0 {
+        let va = a.palette[0]
+        let vb = b.palette[0]
+        if va != vb {
+            for idx in 0..4096 {
+                out.push((idx, vb, va))
+            }
+        }
+        return true
+    }
+    if ba == 0 {
+        let va = a.palette[0]
+        let db = b.data else return false
+        let per = usize.wrap(64 / bb)
+        let mask = (1u64 << u64.wrap(bb)) - 1u64
+        let shift = u64.wrap(bb)
+        if db.len() * per < 4096usize {
+            return false
+        }
+        unsafe {
+            let dp = db.as_ptr()
+            let pp = b.palette.as_ptr()
+            var idx: usize = 0
+            var w: usize = 0
+            while idx < 4096usize {
+                var xb = u64.wrap(dp.add(w).read())
+                w += 1
+                let end = (idx + per).min(4096usize)
+                var k = idx
+                while k < end {
+                    let vb = pp.add(usize.wrap(xb & mask)).read()
+                    if va != vb {
+                        out.push((i32.wrap(k), vb, va))
+                    }
+                    xb = xb >> shift
+                    k += 1
+                }
+                idx = end
+            }
+        }
+        return true
+    }
+    if bb == 0 {
+        let vb = b.palette[0]
+        let da = a.data else return false
+        let per = usize.wrap(64 / ba)
+        let mask = (1u64 << u64.wrap(ba)) - 1u64
+        let shift = u64.wrap(ba)
+        if da.len() * per < 4096usize {
+            return false
+        }
+        unsafe {
+            let dp = da.as_ptr()
+            let pp = a.palette.as_ptr()
+            var idx: usize = 0
+            var w: usize = 0
+            while idx < 4096usize {
+                var xa = u64.wrap(dp.add(w).read())
+                w += 1
+                let end = (idx + per).min(4096usize)
+                var k = idx
+                while k < end {
+                    let va = pp.add(usize.wrap(xa & mask)).read()
+                    if va != vb {
+                        out.push((i32.wrap(k), vb, va))
+                    }
+                    xa = xa >> shift
+                    k += 1
+                }
+                idx = end
+            }
+        }
+        return true
+    }
+    let da = a.data else return false
+    let db = b.data else return false
+    if ba == bb {
+        let per = usize.wrap(64 / ba)
+        let mask = (1u64 << u64.wrap(ba)) - 1u64
+        let shift = u64.wrap(ba)
+        if da.len() * per < 4096usize or db.len() * per < 4096usize {
+            return false
+        }
+        var same_pal = pal_a_len == pal_b_len
+        if same_pal {
+            for j in 0..pal_a_len {
+                if a.palette[j] != b.palette[j] {
+                    same_pal = false
+                    break
+                }
+            }
+        }
+        var b_for_a: [u16; 256] = [0xFFFFu16; 256]
+        if not same_pal {
+            for ja in 0..pal_a_len {
+                let va = a.palette[ja]
+                for jb in 0..pal_b_len {
+                    if b.palette[jb] == va {
+                        b_for_a[ja] = u16.wrap(jb)
+                        break
+                    }
+                }
+            }
+        }
+        unsafe {
+            let dpa = da.as_ptr()
+            let dpb = db.as_ptr()
+            let ppa = a.palette.as_ptr()
+            let ppb = b.palette.as_ptr()
+            let map_p = b_for_a.as_ptr()
+            var idx: usize = 0
+            var w: usize = 0
+            while idx < 4096usize {
+                let wa = u64.wrap(dpa.add(w).read())
+                let wb = u64.wrap(dpb.add(w).read())
+                w += 1
+                let end = (idx + per).min(4096usize)
+                if same_pal {
+                    if wa != wb {
+                        var xa = wa
+                        var xb = wb
+                        var k = idx
+                        while k < end {
+                            let ia = usize.wrap(xa & mask)
+                            let ib = usize.wrap(xb & mask)
+                            if ia != ib {
+                                let va = ppa.add(ia).read()
+                                let vb = ppb.add(ib).read()
+                                if va != vb {
+                                    out.push((i32.wrap(k), vb, va))
+                                }
+                            }
+                            xa = xa >> shift
+                            xb = xb >> shift
+                            k += 1
+                        }
+                    }
+                } else {
+                    var xa = wa
+                    var xb = wb
+                    var k = idx
+                    while k < end {
+                        let ia = usize.wrap(xa & mask)
+                        let ib = usize.wrap(xb & mask)
+                        if usize(map_p.add(ia).read()) != ib {
+                            out.push((i32.wrap(k), ppb.add(ib).read(), ppa.add(ia).read()))
+                        }
+                        xa = xa >> shift
+                        xb = xb >> shift
+                        k += 1
+                    }
+                }
+                idx = end
+            }
+        }
+        return true
+    }
+    // Different bit widths (e.g. 4-bit vs 5-bit): unpack both directly from native longs.
+    let per_a = usize.wrap(64 / ba)
+    let mask_a = (1u64 << u64.wrap(ba)) - 1u64
+    let shift_a = u64.wrap(ba)
+    let per_b = usize.wrap(64 / bb)
+    let mask_b = (1u64 << u64.wrap(bb)) - 1u64
+    let shift_b = u64.wrap(bb)
+    if da.len() * per_a < 4096usize or db.len() * per_b < 4096usize {
+        return false
+    }
+    var va_buf: [u32; 4096] = [0u32; 4096]
+    unsafe {
+        let dpa = da.as_ptr()
+        let ppa = a.palette.as_ptr()
+        let vp = va_buf.as_mut_ptr()
+        var idx: usize = 0
+        var w: usize = 0
+        while idx < 4096usize {
+            var xa = u64.wrap(dpa.add(w).read())
+            w += 1
+            let end = (idx + per_a).min(4096usize)
+            var k = idx
+            while k < end {
+                vp.add(k).write(ppa.add(usize.wrap(xa & mask_a)).read())
+                xa = xa >> shift_a
+                k += 1
+            }
+            idx = end
+        }
+        let dpb = db.as_ptr()
+        let ppb = b.palette.as_ptr()
+        idx = 0
+        w = 0
+        while idx < 4096usize {
+            var xb = u64.wrap(dpb.add(w).read())
+            w += 1
+            let end = (idx + per_b).min(4096usize)
+            var k = idx
+            while k < end {
+                let va = vp.add(k).read()
+                let vb = ppb.add(usize.wrap(xb & mask_b)).read()
+                if va != vb {
+                    out.push((i32.wrap(k), vb, va))
+                }
+                xb = xb >> shift_b
+                k += 1
+            }
+            idx = end
+        }
+    }
+    return true
+}
+
+fn packed_equal(a: Packed, b: Packed) -> bool {
+    let pn = a.palette.len()
+    if pn != b.palette.len() {
+        return false
+    }
+    unsafe {
+        let pa = a.palette.as_ptr()
+        let pb = b.palette.as_ptr()
+        for i in 0..pn {
+            if pa.add(i).read() != pb.add(i).read() {
+                return false
+            }
+        }
+    }
+    match a.data {
+        none => return b.data == none,
+        some(da) => {
+            let db = b.data else return false
+            let dn = da.len()
+            if dn != db.len() {
+                return false
+            }
+            unsafe {
+                let pa = da.as_ptr()
+                let pb = db.as_ptr()
+                for i in 0..dn {
+                    if pa.add(i).read() != pb.add(i).read() {
+                        return false
+                    }
+                }
+            }
+            return true
+        },
     }
 }
 
@@ -1322,6 +1854,187 @@ fn section_unpack(sec: Section, wire: mut List<u8>, out: mut List<u32>) -> i32 {
     wire.clear()
     sec.block_container.write(mut wire)
     return decode_wire_into(wire, mut out)
+}
+
+fn section_diff_states(fresh: Section, was: Section, pk_a: Shared<Packed>?, pk_b: Shared<Packed>?, wire_a: mut List<u8>, wire_b: mut List<u8>, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32, u32)>) {
+    let air_a = fresh.only_air()
+    let air_b = was.only_air()
+    if air_a and air_b {
+        return
+    }
+    if air_a {
+        let sb = section_unpack(was, mut wire_b, mut vals_b)
+        if sb >= 0 {
+            let vb = u32.wrap(sb)
+            if vb != AIR_STATE {
+                for idx in 0..4096 {
+                    out.push((idx, vb, AIR_STATE))
+                }
+            }
+            return
+        }
+        unsafe {
+            let pb = vals_b.as_ptr()
+            for idx in 0..4096usize {
+                let vb = pb.add(idx).read()
+                if vb != AIR_STATE {
+                    out.push((i32.wrap(idx), vb, AIR_STATE))
+                }
+            }
+        }
+        return
+    }
+    if air_b {
+        let sa = section_unpack(fresh, mut wire_a, mut vals_a)
+        if sa >= 0 {
+            let va = u32.wrap(sa)
+            if va != AIR_STATE {
+                for idx in 0..4096 {
+                    out.push((idx, AIR_STATE, va))
+                }
+            }
+            return
+        }
+        unsafe {
+            let pa = vals_a.as_ptr()
+            for idx in 0..4096usize {
+                let va = pa.add(idx).read()
+                if va != AIR_STATE {
+                    out.push((i32.wrap(idx), AIR_STATE, va))
+                }
+            }
+        }
+        return
+    }
+    let ba = fresh.block_container.bits()
+    let bb = was.block_container.bits()
+    if ba == 0 and bb == 0 {
+        let va = fresh.block_container.get_at(0)
+        let vb = was.block_container.get_at(0)
+        if va != vb {
+            for idx in 0..4096 {
+                out.push((idx, vb, va))
+            }
+        }
+        return
+    }
+    if let pa_pk = pk_a {
+        if let pb_pk = pk_b {
+            if packed_equal(pa_pk.value, pb_pk.value) {
+                return
+            }
+            if diff_packed_states(pa_pk.value, pb_pk.value, mut out) {
+                return
+            }
+        }
+    }
+    wire_a.clear()
+    fresh.block_container.write(mut wire_a)
+    wire_b.clear()
+    was.block_container.write(mut wire_b)
+    if bytes_equal(wire_a, wire_b) {
+        return
+    }
+    if ba == bb and ba > 0 and wire_a.len() == wire_b.len() {
+        unsafe {
+            let pa = wire_a.as_ptr()
+            let pb = wire_b.as_ptr()
+            var pos_a: usize = 1
+            var pos_b: usize = 1
+            var same_header = true
+            var pal: [u32; 256] = [0u32; 256]
+            if ba <= 8 {
+                let plen_a = usize(read_varint_wire(pa, mut pos_a))
+                let plen_b = usize(read_varint_wire(pb, mut pos_b))
+                if plen_a != plen_b {
+                    same_header = false
+                } else {
+                    for j in 0..plen_a {
+                        let va = read_varint_wire(pa, mut pos_a)
+                        let vb = read_varint_wire(pb, mut pos_b)
+                        pal[j] = va
+                        if va != vb {
+                            same_header = false
+                            break
+                        }
+                    }
+                }
+            }
+            if same_header and pos_a == pos_b {
+                let per = usize.wrap(64 / ba)
+                let mask = (1u64 << u64.wrap(ba)) - 1u64
+                let shift = u64.wrap(ba)
+                var pos = pos_a
+                var idx: usize = 0
+                while idx < 4096 {
+                    let wa = read_be_u64(pa, pos)
+                    let wb = read_be_u64(pb, pos)
+                    pos += 8
+                    let end = (idx + per).min(4096)
+                    if wa != wb {
+                        var xa = wa
+                        var xb = wb
+                        var k = idx
+                        while k < end {
+                            let ia = xa & mask
+                            let ib = xb & mask
+                            if ia != ib {
+                                let st_a = if ba <= 8 { pal[usize.wrap(ia)] } else { u32.wrap(ia) }
+                                let st_b = if ba <= 8 { pal[usize.wrap(ib)] } else { u32.wrap(ib) }
+                                if st_a != st_b {
+                                    out.push((i32.wrap(k), st_b, st_a))
+                                }
+                            }
+                            xa = xa >> shift
+                            xb = xb >> shift
+                            k += 1
+                        }
+                    }
+                    idx = end
+                }
+                return
+            }
+        }
+    }
+    let sa = decode_wire_into(wire_a, mut vals_a)
+    let sb = decode_wire_into(wire_b, mut vals_b)
+    if sa >= 0 {
+        let va = u32.wrap(sa)
+        unsafe {
+            let pb = vals_b.as_ptr()
+            for idx in 0..4096usize {
+                let vb = pb.add(idx).read()
+                if va != vb {
+                    out.push((i32.wrap(idx), vb, va))
+                }
+            }
+        }
+        return
+    }
+    if sb >= 0 {
+        let vb = u32.wrap(sb)
+        unsafe {
+            let pa = vals_a.as_ptr()
+            for idx in 0..4096usize {
+                let va = pa.add(idx).read()
+                if va != vb {
+                    out.push((i32.wrap(idx), vb, va))
+                }
+            }
+        }
+        return
+    }
+    unsafe {
+        let pa = vals_a.as_ptr()
+        let pb = vals_b.as_ptr()
+        for idx in 0..4096usize {
+            let va = pa.add(idx).read()
+            let vb = pb.add(idx).read()
+            if va != vb {
+                out.push((i32.wrap(idx), vb, va))
+            }
+        }
+    }
 }
 
 fn section_diff(fresh: Section, was: Section, wire_a: mut List<u8>, wire_b: mut List<u8>, vals_a: mut List<u32>, vals_b: mut List<u32>, out: mut List<(i32, u32)>) {

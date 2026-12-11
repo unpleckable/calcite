@@ -374,6 +374,26 @@ impl Scoreboard {
         return Scoreboard.load_with(root, none, mut lines)
     }
 
+    /// Whether `root` has any objectives, scores or teams whose reading uses `ItemCodecs`.
+    pub fn needs_items(root: JavaHashMap<String, Tag>) -> bool {
+        let data = match at(root, "data") {
+            some(Tag.Compound(d)) => d,
+            _ => return false,
+        }
+        for key in ["Objectives", "PlayerScores", "Teams"] {
+            if let given = at(data, key) {
+                match given {
+                    Tag.List(l) => if not l.is_empty() { return true },
+                    Tag.ByteArray(a) => if not a.is_empty() { return true },
+                    Tag.IntArray(a) => if not a.is_empty() { return true },
+                    Tag.LongArray(a) => if not a.is_empty() { return true },
+                    _ => return true,
+                }
+            }
+        }
+        return false
+    }
+
     /// `load`, with `items` to read texts and criteria with.
     pub fn load_with(root: JavaHashMap<String, Tag>, items: ItemCodecs?, lines: mut List<Entry>) -> Scoreboard {
         var out = Scoreboard.fresh()
@@ -444,7 +464,7 @@ impl Scoreboard {
                         var entry = List<String>()
                         let id = slot_of(slot.copy())
                         if id == none {
-                            entry.push("Unknown element name:{slot}")
+                            entry.push("Unknown element name: {slot}")
                         }
                         var objective: String? = none
                         match name {
@@ -606,6 +626,7 @@ impl Scoreboard {
         }
         self.team_of.insert(player.copy(), team.copy())
         self.teams[team].players.insert(player.copy())
+        self.changes += 1
     }
 
     /// `ScoreboardSaveData.Packed` as `store` packs it and its codec writes it: each list or map
@@ -839,6 +860,7 @@ impl Scoreboard {
         for p in gone.players {
             _ = self.team_of.remove(p)
         }
+        self.changes += 1
         self.dirty = true
     }
 
@@ -855,6 +877,7 @@ impl Scoreboard {
         let left = self.leave_team(player)
         self.team_of.insert(player.copy(), team.copy())
         self.teams[team].players.insert(player.copy())
+        self.changes += 1
         self.dirty = true
         return left
     }
@@ -867,6 +890,7 @@ impl Scoreboard {
         if self.teams.contains(t) {
             self.teams[t].players.remove(player)
         }
+        self.changes += 1
         self.dirty = true
         return some(t)
     }
@@ -1710,7 +1734,7 @@ fn named(m: JavaHashMap<String, Tag>, key: str, names: List<str>, default: i32, 
             return i32.wrap(i)
         }
     }
-    errors.push("Unknown element name:{name}")
+    errors.push("Unknown element name: {name}")
     return default
 }
 

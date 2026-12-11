@@ -26,7 +26,7 @@ import worldgen.survive.{Env}
 /// `damage` of a tool's durability.
 pub struct Transform {
     pub provider: usize
-    pub sound: String
+    pub sound: String?
     pub event: i32
     pub disallowed: List<i32>
     pub loot: String?
@@ -99,10 +99,10 @@ impl Transformers {
         let m = try map_of(value)
         let given = field(m, "block_state_provider") else fail "No key block_state_provider"
         let provider = try self.providers.read(zip, facts, rd, given)
-        var sound = String("minecraft:intentionally_empty")
+        var sound: String? = none
         if let s = field(m, "sound") {
             let name = as_string(s) else fail "a transform's sound isn't an ID"
-            sound = (try Identifier.parse(name)).to_string()
+            sound = some((try Identifier.parse(name)).to_string())
         }
         var event = 0
         if let p = field(m, "particle") {
@@ -117,14 +117,14 @@ impl Transformers {
                 }
             }
             if not found {
-                fail "Unknown element name:{name}"
+                fail "Unknown element name: {name}"
             }
         }
         var disallowed = List<i32>()
         if let Json.Array(faces) = field(m, "disallowed_faces") ?? Json.Null {
             for face in faces {
                 let name = as_string(face) ?? String()
-                let d = direction_named(name.copy()) else fail "Unknown element name:{name}"
+                let d = direction_named(name.copy()) else fail "Unknown element name: {name}"
                 disallowed.push(d)
             }
         }
@@ -137,7 +137,7 @@ impl Transformers {
         if let d = field(m, "drop_strategy") {
             let name = as_string(d) ?? String()
             if name != "clicked_face" and name != "from_middle" {
-                fail "Unknown element name:{name}"
+                fail "Unknown element name: {name}"
             }
             from_face = name == "clicked_face"
         }
@@ -145,7 +145,7 @@ impl Transformers {
         if let t = field(m, "transform_type") {
             let name = as_string(t) ?? String()
             if name != "copper_chest" and name != "single_block" {
-                fail "Unknown element name:{name}"
+                fail "Unknown element name: {name}"
             }
             copper_chest = name == "copper_chest"
         }

@@ -2,6 +2,79 @@
 
 Issues, ideas and pull requests are welcome.
 
-Contributions are licensed under the [MIT License](LICENSE), like the rest of Calcite. No CLA or sign-off is required.
+Contributions are licensed under the [MIT License](LICENSE), like the rest of Calcite. No CLA or sign-off is required. Calcite contains no Mojang code or assets.
 
 Plugins aren't contributions to Calcite. They use the MIT plugin API, can have any license, and need nothing.
+
+## Pull requests
+
+- Use a short, imperative title. Squash-merged PR titles feed directly into the nightly changelog (`Optimize`, `Speed up`, `Cut` and `Reduce` group under Performance; `Add`, `Implement`, `Support` and `Upgrade` under Features; others under Fixes).
+- Start `## Summary` with a short plain-English explanation of what changed for players, server operators or developers, without symbol names or file paths. Put the code-level breakdown (files, functions, vanilla classes/methods, decision IDs, packet/RNG counts) under `## Details`.
+- Add or update tests for every behavior change, and run existing tests before opening a PR so nothing regresses.
+- For performance changes (tick time, throughput, memory or startup), include a `## Performance` section with before/after measurements and an embedded chart in Calcite's site style rendered with `cd site && bun run chart`. Host chart PNGs on the `media` branch under `<branch>/` (or on your fork's `media` branch, or attach them directly to the PR on GitHub); never commit PR chart PNGs to `main`. Ready PRs with `## Performance` (or `## Benchmark(s)`) fail `PR standards` CI without an embedded image.
+- List the checks you ran (and anything you didn't run, such as the Java oracle rig) in the PR description.
+- Keep all five supported languages (`en`, `zh`, `ja`, `es`, `pt`) in sync whenever you add or change Calcite commands, in-game messages, Calcite-styled console/server logs, `calcite.properties` keys, website strings, or translated docs (`docs/i18n/{zh-CN,ja,es,pt-BR}/`). Write natural, native-sounding phrasing for each language rather than literal English translations.
+- CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, embedded performance chart on performance PRs, `## Verification`, and `## Checklist`; `Format` runs `calx fmt --check` on changed Calx files; `i18n parity` runs `calx tools/check_i18n.calx` across server translations, `calcite.properties` descriptions, console `Look.Words` logs, and translated docs; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
+
+## Performance charts
+
+`site/scripts/chart.tsx` renders Calcite-styled cobalt-on-paper PNG charts across 12 panel types (`bar`, `compare`, `line`, `columns`, `breakdown`, `range`, `delta`, `waterfall`, `scatter`, `heatmap`, `histogram`, `table`), with multi-panel layouts (`layout` or arbitrary `rowsLayout`), KPI stat strips, reference lines, log axes, spread bands, annotations, CSV input, and batch mode:
+
+```sh
+cd site
+bun run chart -- path/to/spec.json --out chart.png
+bun run chart -- path/to/spec.json --invert --out chart-dark.png
+bun run chart -- --csv results.csv --type line --title "Scaling" --out scaling.png
+bun run chart -- --type compare --title "Warm boot" --unit ms --better lower \
+  --series "main,This PR" --row "Done:664.8,34.3" --row "First list:766.3,139.1" --out boot.png
+bun run chart -- --help
+```
+
+To support both light and dark GitHub themes, render a second inverted PNG with `--invert`, push both under `<branch>/` on the `media` branch, and embed them with `<picture>`:
+
+```html
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ellipog/calcite/media/<branch>/chart-dark.png">
+  <img alt="Chart description" src="https://raw.githubusercontent.com/ellipog/calcite/media/<branch>/chart.png" width="900">
+</picture>
+```
+
+## Running checks
+
+Formatting and i18n parity:
+
+```sh
+calx fmt --check <files>
+calx tools/check_i18n.calx --base origin/main
+```
+
+Single test:
+
+```sh
+calx src/test/<name>.calx
+```
+
+Full unit suite (with leak checking):
+
+```sh
+CALX_LEAKS=1 calx src/test/run.calx --suite --mode debug
+CALX_LEAKS=1 calx src/test/run.calx --suite --mode release
+```
+
+Oracle rig probes (for vanilla parity changes; requires Java 25 for vanilla recording and packet checks):
+
+```sh
+calx rig/runner/rig.calx score --probe <name>
+```
+
+Multi-threaded lockstep check:
+
+```sh
+calx rig/lockstep.calx
+```
+
+Website (`site/`):
+
+```sh
+cd site && bun run typecheck && bun run lint && bun run build
+```

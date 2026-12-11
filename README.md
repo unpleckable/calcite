@@ -1,5 +1,9 @@
 <img src="assets/logo/calcite-banner.png" alt="Calcite" width="100%">
 
+<p align="center">
+  <strong>English</strong> · <a href="docs/i18n/README.zh-CN.md">简体中文</a> · <a href="docs/i18n/README.ja.md">日本語</a> · <a href="docs/i18n/README.es.md">Español</a> · <a href="docs/i18n/README.pt-BR.md">Português</a>
+</p>
+
 A Minecraft Java Edition server written from scratch in [Calx](https://calxlang.com).
 
 Goals:
@@ -14,7 +18,7 @@ Phase 5 made the world: chunks, storage, regions and worldgen. On the [benchmark
 
 - **Worldgen matches vanilla.** The Overworld, the Nether and the End pass the worldgen suites on the rig's seed grid. With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's; the blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either.
 - **Worlds round-trip** between vanilla and Calcite, and one region thread and many give identical results from the same input log.
-- **Generation:** on the [worldgen benchmark](bench/README.md#worldgen-benchmark), with Terralith and Terratonic, set up as C2ME's own benchmark is, Calcite pregenerates 80.1 chunks a second through the whole server on one thread, 414.8 on 8 and 878.6 on 32. On the same machine, C2ME makes 48.8, 312.5 and 687.1, Paper 52.8, 313.7 and 312.5, and vanilla 37.9, 98.0 and 112.9. Without the packs, Calcite makes 2,022 chunks a second of vanilla's own worldgen on 32 threads.
+- **Generation:** on the [worldgen benchmark](bench/README.md#worldgen-benchmark) (Minecraft 26.3 on Linux, median of 3 rotating passes), with Terralith and Terratonic, set up as C2ME's own benchmark is, Calcite pregenerates 239.5 chunks a second through the whole server on one thread, 1,398.0 on 8 and 1,771.6 on 32. On the same machine, C2ME makes 57.2, 442.8 and 848.7, Paper 60.9, 369.3 and 398.7, and vanilla 40.4, 86.5 and 90.2. Without the packs, Calcite makes 484.9 chunks a second on one thread and 3,824.4 on 32 (against C2ME's 82.8 and 1,265.4, Paper's 90.1 and 796.9, and vanilla's 63.1 and 253.0).
 - **A real client:** Mojang's client joining a new world at view distance 32 has all 3,725 chunks in 3.1 s. Flying at 25 times vanilla's speed, 269 blocks a second, it has 97.9% of its view on average and never less than 90.7%.
 - **Memory:** the server holds 77 MiB idle, 365 MiB with one still view-32 player, and at most 1,117 MiB while that player flies at 25×.
 - **Light** is 1.6 to 1.8 times as fast as vanilla's engine on the rig's terrain workloads, with the same light to the nibble.
@@ -23,7 +27,7 @@ Acta board: aaen-studios/calcite ([open](https://acta.aaenz.no/aaen-studios/calc
 
 ## Download
 
-There's no release yet. Each night the newest commit whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64): [calcitemc.com/download](https://calcitemc.com/download), or the [`nightly` release](https://github.com/ellipog/calcite/releases/tag/nightly). These are development builds, so back up a world before you open it with one. On Linux the server needs glibc and libcurl with CA certificates, which minimal container images lack ([what to install](docs/guide/start.md#download-a-nightly)). [Getting started](docs/guide/start.md) says how to start one, or build it yourself.
+There's no release yet. Each night the newest commit whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64): [calcitemc.com/download](https://calcitemc.com/download), or [GitHub Releases](https://github.com/ellipog/calcite/releases) (last 30 days of dated nightlies with changelogs, plus maintenance builds for older Minecraft versions). These are development builds, so back up a world before you open it with one. On Linux the server needs glibc and libcurl with CA certificates, which minimal container images lack ([what to install](docs/guide/start.md#download-a-nightly)). [Getting started](docs/guide/start.md) says how to start one, or build it yourself.
 
 ## Docs
 

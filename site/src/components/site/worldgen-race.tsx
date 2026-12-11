@@ -6,30 +6,51 @@
 
 import { useState } from 'react';
 import { BarChart } from '@/components/charts';
+import { useLocale } from '@/components/locale-provider';
 import { Segmented } from '@/components/ui/form';
 import { DATA } from '@/lib/data';
+import { t as tpl } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
 
 const P = DATA.packs;
+const W = DATA.worldgen;
 const THREADS = P.calcite.map((r) => r.threads);
-const fmt = (v: number) => v.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-const at = (runs: readonly { threads: number; cps: number }[], t: number) => runs.find((r) => r.threads === t)!.cps;
+const at = (runs: readonly { threads: number; cps: number }[], n: number) => runs.find((r) => r.threads === n)!.cps;
 
-export function WorldgenRace({ className, defaultThreads = 32 }: { className?: string; defaultThreads?: number }) {
-	const [t, setT] = useState(defaultThreads);
+export function WorldgenRace({
+	className,
+	defaultThreads = 32,
+	threads,
+	onThreadsChange,
+	which = 'packs',
+}: {
+	className?: string;
+	defaultThreads?: number;
+	threads?: number;
+	onThreadsChange?: (n: number) => void;
+	which?: 'packs' | 'worldgen';
+}) {
+	const [local, setLocal] = useState(defaultThreads);
+	const n = threads ?? local;
+	const setN = onThreadsChange ?? setLocal;
+	const { dict, intl } = useLocale();
+	const bc = dict.benchCharts;
+	const src = which === 'worldgen' ? { calcite: W.runs, c2me: W.c2me, paper: W.paper, vanilla: W.vanilla } : P;
+	const fmt = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 	const rows = [
-		{ name: 'Calcite', v: at(P.calcite, t), strong: true },
-		{ name: 'C2ME', v: at(P.c2me, t) },
-		{ name: 'Paper', v: at(P.paper, t) },
-		{ name: 'Vanilla', v: at(P.vanilla, t) },
+		{ name: 'Calcite', v: at(src.calcite, n), strong: true },
+		{ name: 'C2ME', v: at(src.c2me, n) },
+		{ name: 'Paper', v: at(src.paper, n) },
+		{ name: bc.vanilla, v: at(src.vanilla, n) },
 	];
 	const lead = rows[0].v / Math.max(...rows.slice(1).map((r) => r.v));
+	const th = tpl(n === 1 ? bc.threadsOne : bc.threadsMany, { n });
 	return (
 		<div className={cn('grid gap-5', className)}>
 			<div className="flex flex-wrap items-end justify-between gap-4">
-				<Segmented label="Threads" name="race-threads" options={THREADS.map(String)} defaultValue={String(defaultThreads)} onChange={(v) => setT(+v)} />
+				<Segmented label={bc.threadsLabel} name="race-threads" options={THREADS.map(String)} value={String(n)} onChange={(v) => setN(+v)} />
 				<p className="font-mono text-xs leading-normal" aria-live="polite">
-					{t} thread{t > 1 ? 's' : ''} · Calcite {lead.toFixed(2)}× the next fastest
+					{th} · {tpl(bc.nextFastest, { x: lead.toFixed(2) })}
 				</p>
 			</div>
 			<BarChart
@@ -39,11 +60,11 @@ export function WorldgenRace({ className, defaultThreads = 32 }: { className?: s
 					v: r.v,
 					strong: r.strong,
 					label: fmt(r.v),
-					aria: `${r.name}, ${t} threads: ${fmt(r.v)} chunks a second`,
-					tip: `<b>${r.name}</b> · ${t} thread${t > 1 ? 's' : ''}<br>${fmt(r.v)} chunks a second`,
+					aria: `${r.name}, ${th}: ${tpl(bc.chunksPerSec, { v: fmt(r.v) })}`,
+					tip: `<b>${r.name}</b> · ${th}<br>${tpl(bc.chunksPerSec, { v: fmt(r.v) })}`,
 				}))}
 			/>
-			<p className="font-mono text-[11px] leading-normal">chunks a second · higher is better</p>
+			<p className="font-mono text-[11px] leading-normal">{bc.higherIsBetter}</p>
 		</div>
 	);
 }

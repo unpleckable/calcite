@@ -31,6 +31,9 @@ import world.spawn.{BORDER_HALF}
 /// also lets selectors such as `@a` be used.
 pub const GAMEMASTERS: i32 = 2
 
+/// The permission level `debug` and `profile` need, vanilla's `ADMINS`.
+pub const ADMINS: i32 = 3
+
 /// The permission level `stop` needs, vanilla's `OWNERS`, which the console has.
 pub const OWNERS: i32 = 4
 
@@ -418,6 +421,18 @@ pub enum ComputeFrom {
     Entity(Selector)
 }
 
+/// What `profile` (and `calcite profile`) does (CAL-1546).
+pub enum ProfileAction {
+    Start(String)
+    Stop(String)
+    Status
+    Cancel
+    Spikes
+    Entities
+    Chunks
+    Monitor(String)
+}
+
 /// What `debug` does (CAL-363): starts or stops the tick profiler, or traces the functions named,
 /// or a tag's where it's a tag.
 pub enum DebugAction {
@@ -607,6 +622,21 @@ pub enum RestartAsk {
     Transfer
 }
 
+/// What `update` asks for (CAL-1544): same-Minecraft-version update with zero-disconnect hot
+/// restart, dry-run check, or rollback to the previous binary.
+pub enum UpdateAsk {
+    Check
+    Rollback
+    Apply(String, bool, bool)
+}
+
+/// What `upgrade` asks for (CAL-1545): cross-Minecraft-version upgrade with pre-upgrade world
+/// backup (unless `--no-backup`) and plugin upgrades enabled by default (unless `--no-plugins`).
+pub enum UpgradeAsk {
+    Check
+    Apply(String, bool, bool, bool)
+}
+
 /// What `execute` runs at its end (CAL-165): a command, or a condition, which says whether it
 /// held.
 pub enum ExecuteEnd {
@@ -646,6 +676,11 @@ pub enum Parsed {
     Stop
     /// `restart`, `restart into <path>` and `restart transfer`, Calcite's own (CAL-909).
     Restart(RestartAsk)
+    /// `update` (`check`, `rollback`, `<tag>`, `--plugins`, `--force`), Calcite's own (CAL-1544).
+    Update(UpdateAsk)
+    /// `upgrade` (`check`, `<version>`, `--no-backup`, `--no-plugins`, `--force`), Calcite's own
+    /// (CAL-1545).
+    Upgrade(UpgradeAsk)
     /// `quarantine list` and `quarantine release <id>`, Calcite's own (CAL-1045).
     QuarantineList
     QuarantineRelease(u32)
@@ -701,7 +736,6 @@ pub enum Parsed {
     /// advancement, none for every one, and the criterion, where only that's named.
     Advancement(bool, Selector, i32, Identifier?, String?)
 
-
     /// `gamemode <gamemode> [<target>]`, or one of Calcite's aliases: the mode, and the players,
     /// or `none` for the one running it.
     GameMode(GameType, Selector?)
@@ -711,6 +745,9 @@ pub enum Parsed {
     /// has, as a `dimension` argument reads any identifier, and the players to go there, or `none`
     /// for the one running it (CAL-69).
     Dimension(Identifier, Selector?)
+    /// `calcite language [auto|en|zh|ja|es|pt]`: `none` to query, or the chosen code to set
+    /// (CAL-1550).
+    Language(String?)
     /// `pregen ...`: pregenerating chunks (CAL-71, D275).
     Pregen(PregenCommand)
     /// `help [<command>]`: the usage of every command the source may use, or of what the
@@ -836,13 +873,12 @@ pub enum Parsed {
     LocatePoi(Identifier, bool)
     /// `forceload ...` (D622).
     ForceLoad(ForceLoadAction)
-    /// `effect give <targets> <effect> ...` (D675): those named, the effect's ID, the seconds,
-    /// `none` where none's given, -1 for `infinite`, the amplifier, 0 where none's given, and
-    /// whether its particles show, as they do unless `hideParticles` is true.
-    EffectGive(Selector, Identifier, i32?, i32, bool)
-    /// `effect clear [<targets> [<effect>]]` (D675): those named, or `none` for the one running
-    /// it, and the effect's ID, `none` for all.
-    EffectClear(Selector?, Identifier?)
+    /// `effect give <targets> <effect|#tag> ...` (26.4): those named, the effect ID or `#tag`,
+    /// the seconds (`none` default, -1 `infinite`), amplifier (0 default), and show particles.
+    EffectGive(Selector, (Identifier, bool), i32?, i32, bool)
+    /// `effect clear [<targets> [<effect|#tag>]]` (26.4): those named, or `none` for source,
+    /// and the effect ID or `#tag`, `none` for all.
+    EffectClear(Selector?, (Identifier, bool)?)
     /// `gamerule <rule> [<value>]` (CAL-298): the rule's name, without `minecraft:`, and the value
     /// it's set to, true and false as 1 and 0, or `none` to ask what it is.
     GameRule(String, i32?)
@@ -863,6 +899,14 @@ pub enum Parsed {
     Compute(ComputeFrom, bool, Tag, f32)
     /// `test` (CAL-365): what it does.
     Test(TestAction)
+    /// `tps`: live server TPS, MSPT, CPU and memory summary (CAL-1546).
+    Tps
+    /// `mspt`: detailed tick-time percentiles and top tick phases (CAL-1546).
+    Mspt
+    /// `health` / `calcite health`: full server health snapshot (CAL-1546).
+    Health
+    /// `profile ...` / `calcite profile ...`: built-in profiler commands (CAL-1546).
+    Profile(ProfileAction)
     /// A command that reads but has nothing here to run it, by its nodes' names. No path of
     /// vanilla's 26.3 tree reaches it (audit round 15 listed all 2,471 nodes, CAL-520).
     Unrun(String)
@@ -951,10 +995,17 @@ pub fn full_tree() -> Tree {
     var t = Tree.vanilla()
     let calcite = t.add(0, Node.literal("calcite", false, GAMEMASTERS))
     let flyspeed = t.add(calcite, Node.literal("flyspeed", true, 0))
-    _ = t.add(flyspeed, Node.argument("speed", "brigadier:float", float_range(0.0f32, MOST_FLY_SPEED), true))
+    _ = t.add(flyspeed, Node.argument("speed", "float", float_range(0.0f32, MOST_FLY_SPEED), true))
     let dimension = t.add(calcite, Node.literal("dimension", false, 0))
     let to = t.add(dimension, Node.argument("dimension", "dimension", [], true))
     _ = t.add(to, players("target"))
+    _ = t.add(calcite, Node.literal("health", true, 0))
+    let cprof = t.add(calcite, Node.literal("profile", false, ADMINS))
+    profile_subcommands(mut t, cprof)
+    let lang = t.add(calcite, Node.literal("language", true, 0))
+    for code in ["auto", "en", "zh", "ja", "es", "pt"] {
+        _ = t.add(lang, Node.literal(code, true, 0))
+    }
     for name in ["gmc", "gms", "gma", "gmsp"] {
         let alias = t.add(0, Node.literal(name, true, GAMEMASTERS))
         _ = t.add(alias, players("target"))
@@ -965,14 +1016,41 @@ pub fn full_tree() -> Tree {
     let restart = t.add(0, Node.literal("restart", true, OWNERS))
     _ = t.add(restart, Node.literal("transfer", true, 0))
     let into = t.add(restart, Node.literal("into", false, 0))
-    _ = t.add(into, Node.argument("path", "brigadier:string", [2], true))
+    _ = t.add(into, Node.argument("path", "greedy_string", [], true))
     // `quarantine list` and `quarantine release <id>`, the owners' alone, as `restart` is: what
     // crashed the server, kept out of the world, and let back (CAL-1045).
     let quarantine = t.add(0, Node.literal("quarantine", false, OWNERS))
     _ = t.add(quarantine, Node.literal("list", true, 0))
     let release = t.add(quarantine, Node.literal("release", false, 0))
-    _ = t.add(release, Node.argument("id", "brigadier:integer", int_min(1), true))
+    _ = t.add(release, Node.argument("id", "integer", int_min(1), true))
+    // `update` (same MC version, hot restart, CAL-1544) and `upgrade` (cross MC version, cold
+    // restart + world backup, CAL-1545), owners only.
+    let update = t.add(0, Node.literal("update", true, OWNERS))
+    _ = t.add(update, Node.literal("check", true, 0))
+    _ = t.add(update, Node.literal("rollback", true, 0))
+    _ = t.add(update, Node.argument("options", "greedy_string", [], true))
+    let upgrade = t.add(0, Node.literal("upgrade", true, OWNERS))
+    _ = t.add(upgrade, Node.literal("check", true, 0))
+    _ = t.add(upgrade, Node.argument("options", "greedy_string", [], true))
+    // Built-in performance and profiler commands (CAL-1546).
+    _ = t.add(0, Node.literal("tps", true, GAMEMASTERS))
+    _ = t.add(0, Node.literal("mspt", true, GAMEMASTERS))
+    _ = t.add(0, Node.literal("health", true, GAMEMASTERS))
+    let prof = t.add(0, Node.literal("profile", false, ADMINS))
+    profile_subcommands(mut t, prof)
     return t
+}
+
+fn profile_subcommands(t: mut Tree, parent: usize) {
+    let start = t.add(parent, Node.literal("start", true, 0))
+    _ = t.add(start, Node.argument("options", "greedy_string", [], true))
+    let stop = t.add(parent, Node.literal("stop", true, 0))
+    _ = t.add(stop, Node.argument("options", "greedy_string", [], true))
+    for name in ["status", "cancel", "spikes", "entities", "chunks"] {
+        _ = t.add(parent, Node.literal(name, true, 0))
+    }
+    let mon = t.add(parent, Node.literal("monitor", true, 0))
+    _ = t.add(mon, Node.argument("options", "greedy_string", [], true))
 }
 
 /// Every command, as `full_tree` has them, for a world whose feature flags are `features`:
@@ -1004,11 +1082,11 @@ fn pregen_tree(t: mut Tree) {
     }
     let center = t.add(pregen, Node.literal("center", true, 0))
     // A double with no bounds still has its flags, none set.
-    let x = t.add(center, Node.argument("x", "brigadier:double", [0], false))
-    _ = t.add(x, Node.argument("z", "brigadier:double", [0], true))
+    let x = t.add(center, Node.argument("x", "double", [0], false))
+    _ = t.add(x, Node.argument("z", "double", [0], true))
     let radius = t.add(pregen, Node.literal("radius", false, 0))
-    let r = t.add(radius, Node.argument("radius", "brigadier:double", double_range(0.0, BORDER_HALF), true))
-    _ = t.add(r, Node.argument("radius_z", "brigadier:double", double_range(0.0, BORDER_HALF), true))
+    let r = t.add(radius, Node.argument("radius", "double", double_range(0.0, BORDER_HALF), true))
+    _ = t.add(r, Node.argument("radius_z", "double", double_range(0.0, BORDER_HALF), true))
     let shape = t.add(pregen, Node.literal("shape", false, 0))
     for s in Shape.all() {
         _ = t.add(shape, Node.literal(s.name(), true, 0))
@@ -1018,7 +1096,7 @@ fn pregen_tree(t: mut Tree) {
         _ = t.add(pattern, Node.literal(p.name(), true, 0))
     }
     let quiet = t.add(pregen, Node.literal("quiet", false, 0))
-    _ = t.add(quiet, Node.argument("seconds", "brigadier:integer", int_min(0), true))
+    _ = t.add(quiet, Node.argument("seconds", "integer", int_min(0), true))
 }
 
 // An argument named `name`, `EntityArgument.players()`: many, and only players, flags 2.
@@ -1077,10 +1155,8 @@ pub fn packet(t: Tree, level: i32) -> ClientboundCommands {
     var converted: List<i32> = [-1; t.nodes.len()]
     converted[0] = 0
     fill(t, 0, 0, level, mut specs, mut converted)
-    let alike = alike_specs(specs)
-    // Numbered as `enumerateNodes` numbers them: from a queue, the root first, each node as it
-    // comes out of it the first time, after which its children and the node it redirects to go
-    // in. Its map goes by `equals`, so a node equal to one numbered already is that one, `alike`.
+    // Numbered as 26.4's `enumerateNodes` numbers them: `Reference2IntOpenHashMap` (identity only,
+    // no value-equality dedup), BFS from root.
     var order = List<usize>()
     var numbered: List<i32> = [-1; specs.len()]
     var queue: List<usize> = [0]
@@ -1088,10 +1164,10 @@ pub fn packet(t: Tree, level: i32) -> ClientboundCommands {
     while at < queue.len() {
         let s = queue[at]
         at += 1
-        if numbered[alike[s]] != -1 {
+        if numbered[s] != -1 {
             continue
         }
-        numbered[alike[s]] = i32.wrap(order.len())
+        numbered[s] = i32.wrap(order.len())
         order.push(s)
         for c in specs[s].children {
             queue.push(c)
@@ -1104,44 +1180,15 @@ pub fn packet(t: Tree, level: i32) -> ClientboundCommands {
     for s in order {
         var children = List<i32>()
         for c in specs[s].children {
-            children.push(numbered[alike[c]])
+            children.push(numbered[c])
         }
         var redirect: i32? = none
         if let r = specs[s].redirect {
-            redirect = some(numbered[alike[r]])
+            redirect = some(numbered[r])
         }
         nodes.push(CommandNode { kind: specs[s].kind.copy(), executable: specs[s].executable, restricted: specs[s].restricted, children: children, redirect: redirect })
     }
     return ClientboundCommands { nodes: nodes, root: 0 }
-}
-
-// Each spec's class of those equal to it, as `CommandNode.equals` has it: the same kind and
-// name, argument type and command, and children equal one for one, `Map.equals` of them by
-// name. A spec's children come after it, so from the last to the first each one's children are
-// known. Its class is the first spec of it.
-fn alike_specs(specs: List<Spec>) -> List<usize> {
-    var class: List<usize> = [0; specs.len()]
-    var first = Map<String, usize>()
-    var k = specs.len()
-    while k > 0 {
-        k -= 1
-        var kids: List<usize> = []
-        for c in specs[k].children {
-            kids.push(class[c])
-        }
-        kids.sort()
-        var key = specs[k].same.copy()
-        for c in kids {
-            key.push_str(" {c}")
-        }
-        if let f = first.get(key.copy()) {
-            class[k] = f
-        } else {
-            first.insert(key, k)
-            class[k] = k
-        }
-    }
-    return class
 }
 
 // `fillUsableCommands`: each child of `source` the player may use, copied under `target`, then
@@ -1164,12 +1211,7 @@ fn fill(t: Tree, source: usize, target: usize, level: i32, specs: mut List<Spec>
             Kind.Literal => NodeKind.Literal(n.name.copy()),
             Kind.Argument(_) => NodeKind.Argument { name: n.name.copy(), parser: n.parser, properties: n.properties.copy(), suggestions: n.suggestions.copy() },
         }
-        // Calcite's own nodes are each like no other, as their types and commands are their own.
-        let unique = i64.wrap(child) + 1000000
-        let ty = if n.same_type >= 0 { i64(n.same_type) } else { match n.kind { Kind.Argument(_) => unique, _ => -1 } }
-        let cmd = if n.same_command >= 0 { i64(n.same_command) } else if n.executable { unique } else { -1 }
-        let tag = match n.kind { Kind.Root => 0, Kind.Literal => 1, Kind.Argument(_) => 2 }
-        specs.push(Spec { kind: kind, executable: n.executable, restricted: n.level > 0, children: [], redirect: to, same: "{tag} {n.name} {ty} {cmd}" })
+        specs.push(Spec { kind: kind, executable: n.executable, restricted: n.level > 0, children: [], redirect: to })
         let made = specs.len() - 1
         converted[child] = i32.wrap(made)
         specs[target].children.push(made)
@@ -1187,9 +1229,6 @@ struct Spec {
     restricted: bool
     children: List<usize>
     redirect: usize? = none
-    // What `CommandNode.equals` compares but its children, as text: its kind and name, its
-    // argument type's number and its command's (CAL-345).
-    same: String = String()
 }
 
 /// The command `input`, without its `/`, read for a source whose permission level is `level`,
@@ -1582,6 +1621,70 @@ fn command_of(t: Tree, c: Context) -> Parsed {
         }
         return Parsed.QuarantineList
     }
+    if first == "update" {
+        if words.len() > 1 and words[1] == "check" {
+            return Parsed.Update(UpdateAsk.Check)
+        }
+        if words.len() > 1 and words[1] == "rollback" {
+            return Parsed.Update(UpdateAsk.Rollback)
+        }
+        let raw = match c.argument("options") {
+            some(Value.Text(s)) => s.copy(),
+            _ => String(),
+        }
+        var tag = String()
+        var include_plugins = false
+        var force = false
+        for tok in raw.split(" ") {
+            let part = tok.trim()
+            if part.is_empty() {
+                continue
+            }
+            if part == "--plugins" {
+                include_plugins = true
+            } else if part == "--force" {
+                force = true
+            } else if part == "check" and tag.is_empty() and not include_plugins and not force {
+                return Parsed.Update(UpdateAsk.Check)
+            } else if part == "rollback" and tag.is_empty() and not include_plugins and not force {
+                return Parsed.Update(UpdateAsk.Rollback)
+            } else if not part.starts_with("-") and tag.is_empty() {
+                tag = part.copy()
+            }
+        }
+        return Parsed.Update(UpdateAsk.Apply(tag, include_plugins, force))
+    }
+    if first == "upgrade" {
+        if words.len() > 1 and words[1] == "check" {
+            return Parsed.Upgrade(UpgradeAsk.Check)
+        }
+        let raw = match c.argument("options") {
+            some(Value.Text(s)) => s.copy(),
+            _ => String(),
+        }
+        var target_version = String()
+        var backup = true
+        var include_plugins = true
+        var force = false
+        for tok in raw.split(" ") {
+            let part = tok.trim()
+            if part.is_empty() {
+                continue
+            }
+            if part == "--no-backup" {
+                backup = false
+            } else if part == "--no-plugins" {
+                include_plugins = false
+            } else if part == "--force" {
+                force = true
+            } else if part == "check" and target_version.is_empty() and backup and include_plugins and not force {
+                return Parsed.Upgrade(UpgradeAsk.Check)
+            } else if not part.starts_with("-") and target_version.is_empty() {
+                target_version = part.copy()
+            }
+        }
+        return Parsed.Upgrade(UpgradeAsk.Apply(target_version, backup, include_plugins, force))
+    }
     if first == "seed" {
         return Parsed.Seed
     }
@@ -1868,7 +1971,6 @@ fn command_of(t: Tree, c: Context) -> Parsed {
         return Parsed.Rotate(target, none, some(Facing.Entity(toward, eyes_of(c.argument("facingAnchor")))))
     }
     if first == "swing" {
-
         let hand = if words.len() > 2 and words[2] == "offhand" { 1 } else { 0 }
         let kind = match c.argument("animation") {
             some(Value.Swing(k)) => k,
@@ -1882,7 +1984,7 @@ fn command_of(t: Tree, c: Context) -> Parsed {
         return Parsed.StopSound(targets, from, id_given(c.argument("sound")))
     }
     let aliases = [("gmc", GameType.Creative)
-, ("gms", GameType.Survival), ("gma", GameType.Adventure), ("gmsp", GameType.Spectator)]
+        , ("gms", GameType.Survival), ("gma", GameType.Adventure), ("gmsp", GameType.Spectator)]
     for (name, m) in aliases {
         if first == String(name) {
             return Parsed.GameMode(m, entities(c.argument("target")))
@@ -1892,7 +1994,28 @@ fn command_of(t: Tree, c: Context) -> Parsed {
         if words[1] == "flyspeed" {
             return Parsed.FlySpeed(float_of(c.argument("speed")))
         }
+        if words[1] == "health" {
+            return Parsed.Health
+        }
+        if words[1] == "profile" {
+            return Parsed.Profile(profile_action_of(words, 2, c.argument("options")))
+        }
+        if words[1] == "language" {
+            return Parsed.Language(if words.len() > 2 { some(words[2].copy()) } else { none })
+        }
         return Parsed.Dimension(id(c.argument("dimension")), entities(c.argument("target")))
+    }
+    if first == "tps" {
+        return Parsed.Tps
+    }
+    if first == "mspt" {
+        return Parsed.Mspt
+    }
+    if first == "health" {
+        return Parsed.Health
+    }
+    if first == "profile" {
+        return Parsed.Profile(profile_action_of(words, 1, c.argument("options")))
     }
     if first == "pregen" {
         return Parsed.Pregen(pregen_of(words, c.argument("dimension"), c.argument("x"), c.argument("z"), c.argument("radius"), c.argument("radius_z"), c.argument("seconds")))
@@ -2294,11 +2417,17 @@ fn command_of(t: Tree, c: Context) -> Parsed {
             some(Value.Bool(b)) => b,
             _ => false,
         }
-        return Parsed.EffectGive(who, id(c.argument("effect")), seconds, int_of(c.argument("amplifier")) ?? 0, not hide)
+        let what = match c.argument("effect") {
+            some(Value.Key(i, is_tag)) => (i.copy(), is_tag),
+            some(Value.Id(i)) => (i.copy(), false),
+            _ => (Identifier { namespace: "minecraft", path: "speed" }, false),
+        }
+        return Parsed.EffectGive(who, what, seconds, int_of(c.argument("amplifier")) ?? 0, not hide)
     }
     if first == "effect" and words.len() > 1 and words[1] == "clear" {
         let what = match c.argument("effect") {
-            some(Value.Id(i)) => some(i.copy()),
+            some(Value.Key(i, is_tag)) => some((i.copy(), is_tag)),
+            some(Value.Id(i)) => some((i.copy(), false)),
             _ => none,
         }
         return Parsed.EffectClear(entities(c.argument("targets")), what)
@@ -3059,10 +3188,18 @@ pub fn failure_context(f: Failure) -> Component? {
 /// `CommandBuildContext` looks them up, or suggest, as `CommandSourceStack.getLookup` finds them,
 /// added to `out` (CAL-165, CAL-367, CAL-1182).
 pub fn registry_resource_names(r: Registries, out: mut List<ResourceNames>) {
-    for name in ["predicate", "item_modifier", "loot_table", "slot_source", "context_float_provider", "context_int_provider"] {
+    for name in ["predicate", "item_modifier", "loot_table", "slot_source", "context_float_provider", "context_int_provider", "advancement", "recipe"] {
         if let at = r.find_reloadable(String(name)) {
             out.push(ResourceNames { registry: "minecraft:{name}", names: r.reloadable[at].entries.copy() })
         }
+    }
+    for name in ["damage_type", "trim_pattern", "test_instance", "test_environment"] {
+        if let at = r.find(String(name)) {
+            out.push(ResourceNames { registry: "minecraft:{name}", names: r.synced[at].entries.copy() })
+        }
+    }
+    if let at = r.find_builtin(String("environment_attribute")) {
+        out.push(ResourceNames { registry: String("minecraft:environment_attribute"), names: r.builtin[at].entries.copy() })
     }
     // The types of points of interest and their tags, for `locate poi` (D602).
     if let at = r.find_builtin(String("point_of_interest_type")) {
@@ -3072,9 +3209,13 @@ pub fn registry_resource_names(r: Registries, out: mut List<ResourceNames>) {
         }
         out.push(ResourceNames { registry: String("minecraft:point_of_interest_type"), names: r.builtin[at].entries.copy(), tags: tags })
     }
-    // The mob effects, for `effect` (D675).
+    // The mob effects and their tags, for `effect` (26.4).
     if let at = r.find_builtin(String("mob_effect")) {
-        out.push(ResourceNames { registry: String("minecraft:mob_effect"), names: r.builtin[at].entries.copy() })
+        var tags = List<Identifier>()
+        for t in r.builtin[at].tags {
+            tags.push(t.name.copy())
+        }
+        out.push(ResourceNames { registry: String("minecraft:mob_effect"), names: r.builtin[at].entries.copy(), tags: tags })
     }
     // The biomes and their tags, for `locate biome` (D601).
     if let at = r.find(String("worldgen/biome")) {
@@ -3096,17 +3237,23 @@ pub fn registry_resource_names(r: Registries, out: mut List<ResourceNames>) {
     if let at = r.find(String("dialog")) {
         out.push(ResourceNames { registry: String("minecraft:dialog"), names: r.synced[at].entries.copy() })
     }
-    // The features, for `place feature` (CAL-362).
+    // The features, structures and template pools, for `place` and `locate structure` (26.4).
     if let at = r.find_world(String("worldgen/feature")) {
         out.push(ResourceNames { registry: String("minecraft:worldgen/feature"), names: r.world[at].entries.copy() })
+    }
+    if let at = r.find_world(String("worldgen/structure")) {
+        var tags = List<Identifier>()
+        for t in r.world[at].tags {
+            tags.push(t.name.copy())
+        }
+        out.push(ResourceNames { registry: String("minecraft:worldgen/structure"), names: r.world[at].entries.copy(), tags: tags })
+    }
+    if let at = r.find_world(String("worldgen/template_pool")) {
+        out.push(ResourceNames { registry: String("minecraft:worldgen/template_pool"), names: r.world[at].entries.copy() })
     }
     // The damage types, for `damage` (CAL-165).
     if let at = r.find(String("damage_type")) {
         out.push(ResourceNames { registry: String("minecraft:damage_type"), names: r.synced[at].entries.copy() })
-    }
-    // The test instances, for `test` (CAL-365).
-    if let at = r.find(String("test_instance")) {
-        out.push(ResourceNames { registry: String("minecraft:test_instance"), names: r.synced[at].entries.copy() })
     }
     // The advancements, for `advancement`'s keys to suggest (CAL-1182).
     if let at = r.find_reloadable(String("advancement")) {
@@ -3122,5 +3269,24 @@ pub fn registry_resource_names(r: Registries, out: mut List<ResourceNames>) {
             }
             out.push(ResourceNames { registry: "minecraft:{name}", names: r.world[at].entries.copy(), tags: tags })
         }
+    }
+}
+
+fn profile_action_of(words: List<String>, sub_idx: usize, opt_val: Value?) -> ProfileAction {
+    let sub = if sub_idx < words.len() { words[sub_idx].copy() } else { String("status") }
+    let opts = match opt_val {
+        some(Value.Text(s)) => s.copy(),
+        _ => String(),
+    }
+    return match sub {
+        "start" => ProfileAction.Start(opts),
+        "stop" => ProfileAction.Stop(opts),
+        "status" => ProfileAction.Status,
+        "cancel" => ProfileAction.Cancel,
+        "spikes" => ProfileAction.Spikes,
+        "entities" => ProfileAction.Entities,
+        "chunks" => ProfileAction.Chunks,
+        "monitor" => ProfileAction.Monitor(opts),
+        _ => ProfileAction.Status,
     }
 }

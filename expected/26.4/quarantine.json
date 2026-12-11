@@ -1,0 +1,17 @@
+{
+  "about": "Cases where vanilla itself isn't repeatable, found by the self-check. They aren't scored.",
+  "cases": {
+    "datafix:wgs-unread-middle-2900": "strict-math/shuffled: hash differs from expected; strict-math/interpreter: hash differs from expected; strict-math/c1: hash differs from expected; strict-math/c2: hash differs from expected; strict-math/serial-1cpu: hash differs from expected; strict-math/parallel-8cpu: hash differs from expected; the dimensions DataFixerUpper can't read go through a HashMap keyed by Dynamics, whose hashes take NbtOps' identity hash, so what its partial result holds differs from run to run (CAL-784)",
+    "datafix:wgs-unread-no-type-2860": "strict-math/shuffled: hash differs from expected; strict-math/interpreter: hash differs from expected; strict-math/c1: hash differs from expected; strict-math/c2: hash differs from expected; strict-math/serial-1cpu: hash differs from expected; strict-math/parallel-8cpu: hash differs from expected; the dimensions DataFixerUpper can't read go through a HashMap keyed by Dynamics, whose hashes take NbtOps' identity hash, so what its partial result holds differs from run to run (CAL-784)",
+    "datafix:wgs-unread-no-type-2900": "strict-math/shuffled: hash differs from expected; strict-math/interpreter: hash differs from expected; strict-math/c1: hash differs from expected; strict-math/c2: hash differs from expected; strict-math/serial-1cpu: hash differs from expected; strict-math/parallel-8cpu: hash differs from expected; the dimensions DataFixerUpper can't read go through a HashMap keyed by Dynamics, whose hashes take NbtOps' identity hash, so what its partial result holds differs from run to run (CAL-784)",
+    "nbt:snbt-compound-depth-511": "twice: differs when run again in the same process; c2: hash differs from expected",
+    "nbt:snbt-compound-depth-512": "shuffled: hash differs from expected; twice: hash differs from expected; c2: hash differs from expected",
+    "nbt:snbt-compound-depth-513": "default: hash differs from expected; shuffled: hash differs from expected; twice: hash differs from expected; c2: hash differs from expected",
+    "nbt:snbt-compound-depth-514": "shuffled: hash differs from expected; interpreter: hash differs from expected; c1: hash differs from expected; serial-1cpu: hash differs from expected; parallel-8cpu: hash differs from expected",
+    "nbt:snbt-list-depth-511": "interpreter: hash differs from expected",
+    "nbt:snbt-list-depth-512": "interpreter: hash differs from expected",
+    "nbt:snbt-list-depth-513": "interpreter: hash differs from expected",
+    "nbt:snbt-list-depth-514": "interpreter: hash differs from expected",
+    "world_folder:player-upgrade-items-100": "Vanilla 26.4 ExtraDataFixUtils.fixRemovedComponentIds hashes Dynamic<Tag> with NbtOps.INSTANCE identity hash into a HashMap, so map iteration order differs from run to run (same root cause as datafix:wgs-unread-*)"
+  }
+}

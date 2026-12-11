@@ -15,8 +15,7 @@ module world.goals
 import math.mth.{floor, table_atan2}
 import std.java.math.{cos, sin}
 import random.legacy.{LegacyRandom}
-import world.block_flags.{COLLISION_TOP_FULL}
-import world.collision.{Aabb, CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks, EntityCollision, entity_can_stand_on}
 import world.experience_orb.{Follower}
 import world.movement.{MovementStates, Mover}
 import world.path_finder.{Path}
@@ -824,6 +823,10 @@ pub struct Melee {
     /// Whether it's a polar bear's, `PolarBearMeleeAttackGoal`: no swing, and near its target
     /// standing up and warning it (CAL-201).
     pub polar: bool = false
+    /// Whether it's a ranged zombie's, `RangedZombieMeleeAttackGoal` (26.4, CAL-1505).
+    pub ranged_zombie: bool = false
+    /// Attack cooldown ticks after hitting (`attackInterval`, default 20; 30 for Frostbite).
+    pub attack_interval: i32 = 20
     pub path: Path? = none
     pub pathed_x: f64 = 0.0
     pub pathed_y: f64 = 0.0
@@ -954,6 +957,10 @@ pub struct Ranged {
     /// Whether it.s a drowned.s, `DrownedTridentAttackGoal`, used only with a trident in its main
     /// hand, which it uses while it runs, aggressive (CAL-200).
     pub drowned: bool = false
+    /// Whether it's a ranged zombie's, `RangedZombieRangedAttackGoal` (26.4, CAL-1505).
+    pub ranged_zombie: bool = false
+    /// `RangedAttackGoal.stopWhenInRange`: true by default, false for Frostbite.
+    pub stop_when_in_range: bool = true
     pub attack_time: i32 = -1
     pub see_time: i32 = 0
     pub target: i32 = -1
@@ -1420,6 +1427,23 @@ impl GoalSelector {
     /// None.
     pub fn new() -> GoalSelector {
         return GoalSelector()
+    }
+
+    /// The entity ID held by a running `RangedAttackGoal`, which stays alive across `canContinueToUse`
+    /// even after `Mob.getTarget()` clears or the target leaves `follow_range` (`RangedAttackGoal.java:60-62`).
+    pub fn ranged_target(self) -> i32? {
+        for e in self.entries {
+            if e.running {
+                if let g = e.goal {
+                    if let Goal.Ranged(r) = g {
+                        if r.target >= 0 {
+                            return some(r.target)
+                        }
+                    }
+                }
+            }
+        }
+        return none
     }
 
     /// Whether a `BreedGoal` of its runs, which reads the mobs near it (CAL-158).
@@ -2135,6 +2159,11 @@ pub struct Wander {
     /// but air (CAL-411).
     pub flying: bool = false
     pub stands: bool = false
+    /// Entity collision context for `FlyingPathNavigation.isStableDestination` (`entityCanStandOn`,
+    /// CAL-1486).
+    pub fall: f64 = 0.0
+    pub descending: bool = false
+    pub walks_on_snow: bool = false
 }
 
 // `RandomPos.generateRandomDirection`: up to `h` across and `v` up or down.
@@ -2216,7 +2245,8 @@ fn stable_within<B: CollisionBlocks>(f: Facts, blocks: B, w: Wander, x: i32, y: 
     }
     if w.flying {
         if w.stands {
-            return f.flags(state_at(blocks, x, y, z)) & COLLISION_TOP_FULL != 0u32
+            let ctx = EntityCollision { y: w.y, fall: w.fall, descending: w.descending, walks_on_snow: w.walks_on_snow }
+            return entity_can_stand_on(f, blocks, state_at(blocks, x, y, z), x, y, z, ctx)
         }
         return not f.is_air(state_at(blocks, x, y - 1, z))
     }
@@ -2436,7 +2466,12 @@ pub fn hover_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: Pa
             continue
         }
         let (x, y0, z) = toward(mut random, w, d, f64(h))
-        let unstable = if stands { f.flags(state_at(blocks, x, y0, z)) & COLLISION_TOP_FULL == 0u32 } else { f.is_air(state_at(blocks, x, y0 - 1, z)) }
+        let unstable = if stands {
+            let ctx = EntityCollision { y: w.y, fall: w.fall, descending: w.descending, walks_on_snow: w.walks_on_snow }
+            not entity_can_stand_on(f, blocks, state_at(blocks, x, y0, z), x, y0, z, ctx)
+        } else {
+            f.is_air(state_at(blocks, x, y0 - 1, z))
+        }
         if y0 < w.min_y or y0 > w.top_y or out_of_home(w, restrict, x, y0, z) or unstable {
             out.push(none)
             continue

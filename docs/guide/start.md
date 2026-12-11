@@ -1,6 +1,6 @@
 ---
 title: Getting started
-description: Download a nightly build of Calcite or build it from source, start it and join it with Minecraft: Java Edition.
+description: Download a nightly build or build from source, start a server, and join with Minecraft.
 ---
 
 # Getting started
@@ -9,13 +9,13 @@ There's no release of Calcite yet. You can download a nightly build, or build it
 
 ## Download a nightly
 
-Each night the newest commit on `main` whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64). [calcitemc.com/download](https://calcitemc.com/download) has the downloads, and so does the [`nightly` release](https://github.com/ellipog/calcite/releases/tag/nightly) on GitHub, with each build's commit and checksums. The archives' addresses don't change from night to night:
+Each night the newest commit on `main` whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64) as a dated prerelease (`nightly-YYYY-MM-DD`, kept for 30 days) with an automatic changelog. [calcitemc.com/download](https://calcitemc.com/download) has the latest and recent builds, and [GitHub Releases](https://github.com/ellipog/calcite/releases) holds every release's commit, changelog and checksums. Stable latest-nightly addresses stay the same from night to night:
 
-- Windows (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-x64.zip>
-- Windows (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-windows-arm64.zip>
-- Linux (x86-64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz>
-- Linux (ARM64): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-arm64.tar.gz>
-- macOS (Apple Silicon): <https://github.com/ellipog/calcite/releases/download/nightly/calcite-macos-arm64.tar.gz>
+- Windows (x86-64): <https://calcitemc.com/download/archive/calcite-windows-x64.zip>
+- Windows (ARM64): <https://calcitemc.com/download/archive/calcite-windows-arm64.zip>
+- Linux (x86-64): <https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz>
+- Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
+- macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
 
 A nightly has passed Calcite's tests and nothing more, so back up a world before you open it with one. Each archive unpacks to a folder, `calcite`, with the server, its `LICENSE`, `NOTICE` and a short readme. Start the server in that folder, or copy it to the folder you want the server's files in, and go on at [Start it](#start-it).
 
@@ -91,7 +91,7 @@ The first time, it writes `server.properties` with every setting vanilla has, at
 When it's ready, a terminal shows its card, here for a later start:
 
 ```text
-   calcite   Minecraft 26.3 · ready in 4.8 ms
+   calcite   Minecraft 26.4 · ready in 4.8 ms
 
   ›  Address    localhost:25565
   ›  Accounts   checked with Mojang
@@ -103,17 +103,17 @@ A file or a pipe, which is how hosting panels run a server, gets vanilla's exact
 
 ## Let players in
 
-The whitelist is on, as vanilla's is by default, and Calcite has no command to change it yet. Either:
+The whitelist is off by default (`white-list=false`), so anyone can join right away. To limit the server to specific players:
 
-- turn it off, with `white-list=false` in `server.properties`;
+- run `whitelist on` and `whitelist add <name>` in the server console (and `op <name>` to make someone an operator);
 - list the players when you [set it up on the download page](https://calcitemc.com/download#setup), which looks each name up with Mojang and writes `whitelist.json`, and `ops.json` for those you mark op; or
-- add each player to `whitelist.json`, as vanilla writes it:
+- set `white-list=true` in `server.properties` and add each player to `whitelist.json`, as vanilla writes it:
 
   ```json
   [{ "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch" }]
   ```
 
-The lists are read as the server starts, so restart it after changing one. Operators go in `ops.json` the same way, with a `level`; `pregen` needs level 4, or the console.
+Console commands save the lists right away; if you edit `whitelist.json` by hand, run `whitelist reload` or restart the server. Operators go in `ops.json` the same way, with a `level`; `pregen` needs level 4, or the console.
 
 ## Join
 
@@ -132,7 +132,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl libcurl4t64 \
  && rm -rf /var/lib/apt/lists/* \
  && arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) \
- && curl -fsSL "https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-$arch.tar.gz" \
+ && curl -fsSL "https://calcitemc.com/download/archive/calcite-linux-$arch.tar.gz" \
     | tar -xz -C /opt
 WORKDIR /data
 EXPOSE 25565

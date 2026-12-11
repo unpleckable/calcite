@@ -1,10 +1,10 @@
-/// Each entity type vanilla 26.3 registers, `EntityTypes`, by its ID, with the canonical name of
+/// Each entity type vanilla 26.4 registers, `EntityTypes`, by its ID, with the canonical name of
 /// its class, `getClass().getCanonicalName()`, as a crash report's `Entity Type` names it
 /// (CAL-1048). In the order of the IDs; read from EntityTypes.java and EntityTypeIds.java.
 module world.entity_classes
 
 /// The types, by ID, each with its class.
-pub const ENTITY_CLASSES: [(str, str); 161] = [
+pub const ENTITY_CLASSES: [(str, str); 163] = [
     ("minecraft:acacia_boat", "net.minecraft.world.entity.vehicle.boat.Boat"),
     ("minecraft:acacia_chest_boat", "net.minecraft.world.entity.vehicle.boat.ChestBoat"),
     ("minecraft:allay", "net.minecraft.world.entity.animal.allay.Allay"),
@@ -63,6 +63,7 @@ pub const ENTITY_CLASSES: [(str, str); 161] = [
     ("minecraft:fishing_bobber", "net.minecraft.world.entity.projectile.FishingHook"),
     ("minecraft:fox", "net.minecraft.world.entity.animal.fox.Fox"),
     ("minecraft:frog", "net.minecraft.world.entity.animal.frog.Frog"),
+    ("minecraft:frostbite", "net.minecraft.world.entity.monster.zombie.Frostbite"),
     ("minecraft:furnace_minecart", "net.minecraft.world.entity.vehicle.minecart.MinecartFurnace"),
     ("minecraft:ghast", "net.minecraft.world.entity.monster.Ghast"),
     ("minecraft:giant", "net.minecraft.world.entity.monster.Giant"),
@@ -75,6 +76,7 @@ pub const ENTITY_CLASSES: [(str, str); 161] = [
     ("minecraft:hopper_minecart", "net.minecraft.world.entity.vehicle.minecart.MinecartHopper"),
     ("minecraft:horse", "net.minecraft.world.entity.animal.equine.Horse"),
     ("minecraft:husk", "net.minecraft.world.entity.monster.zombie.Husk"),
+    ("minecraft:ice_ball", "net.minecraft.world.entity.projectile.throwableitemprojectile.IceBall"),
     ("minecraft:illusioner", "net.minecraft.world.entity.monster.illager.Illusioner"),
     ("minecraft:interaction", "net.minecraft.world.entity.Interaction"),
     ("minecraft:iron_golem", "net.minecraft.world.entity.animal.golem.IronGolem"),
@@ -167,6 +169,33 @@ pub const ENTITY_CLASSES: [(str, str); 161] = [
     ("minecraft:zombie_villager", "net.minecraft.world.entity.monster.zombie.ZombieVillager"),
     ("minecraft:zombified_piglin", "net.minecraft.world.entity.monster.zombie.ZombifiedPiglin"),
 ]
+
+/// Zero-allocation binary search for the index of entity type `id` in `ENTITY_CLASSES`, or -1.
+pub fn entity_type_index(id: str) -> i32 {
+    var lo: usize = 0
+    var hi = ENTITY_CLASSES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = ENTITY_CLASSES[mid].0
+        if at == id {
+            return i32.wrap(mid)
+        }
+        if at < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return -1
+}
+
+/// Entity type ID for an index returned by `entity_type_index`.
+pub fn entity_type_by_index(idx: i32) -> str {
+    if idx >= 0 and usize.wrap(idx) < ENTITY_CLASSES.len() {
+        return ENTITY_CLASSES[usize.wrap(idx)].0
+    }
+    return "minecraft:entity"
+}
 
 /// The place in `ENTITY_CLASSES` of the type `id`, or none where it isn't one.
 pub fn entity_class_place(id: String) -> usize? {

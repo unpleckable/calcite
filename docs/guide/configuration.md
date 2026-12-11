@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: server.properties as vanilla reads it, calcite.properties for Calcite's own settings, the server icon, and the lists of who may join.
+description: server.properties, calcite.properties, server icon, and access lists.
 ---
 
 # Configuration
@@ -20,7 +20,7 @@ The settings Calcite reads so far:
 | `server-ip`, `server-port` | Where it listens. 25565 by default |
 | `online-mode` | Checks players' accounts with Mojang. On by default |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | What the server list shows |
-| `white-list` | Lets in only the players on `whitelist.json` and operators. On by default |
+| `white-list` | Lets in only the players on `whitelist.json` and operators. Off by default |
 | `level-name`, `level-seed`, `level-type`, `generate-structures` | The world's folder, and how a new one is made |
 | `gamemode`, `difficulty`, `hardcore` | A name, such as `creative`, or vanilla's number |
 | `view-distance`, `simulation-distance` | How far players see, and how far the world runs, in chunks |
@@ -65,3 +65,36 @@ Players are told what vanilla tells them: that they're banned, why and until whe
 ## Tries to log in
 
 Vanilla lets an address try to log in as often as it likes. On a public server, `login-throttle=4000` in `calcite.properties` refuses a try from an address that tried less than 4 seconds before, and tells the player to wait a moment.
+
+## Language
+
+Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), and Brazilian Portuguese (`pt`).
+
+By default `language=auto` in `calcite.properties`:
+
+- Each player in game sees Calcite messages in their Minecraft client's language, falling back to English if Calcite doesn't have it yet.
+- Interactive terminals detect the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, hosting panels, and `logs/latest.log` stay vanilla-compatible.
+- Setting `language=zh`, `ja`, `es`, `pt`, or `en` (or tags like `zh-CN` and `pt-BR`) sets the server language explicitly.
+- Operators and the console can switch language live with `/calcite language [auto|en|zh|ja|es|pt]`.
+- Any custom restart or crash message edited in `calcite.properties` is kept verbatim instead of being localized.
+
+## Heartbeat
+
+To count active Calcite servers without collecting metrics, a server sends one small HTTPS POST to `https://calcitemc.com/api/heartbeat` 3 minutes after startup and once per hour after that. The request body contains only a random per-install UUID stored in `cache/heartbeat-id`:
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+Nothing else is sent: no OS or hardware info, no player count or names, no world name, no MOTD, and no port or address. The receiver disables HTTP access logging, strips forwarded IP headers, and stores only `(id, last_seen)` to count unique servers active within a 90-minute window.
+
+The heartbeat runs on a background thread with short timeouts, fails silently when offline, and never runs during `--replay` or test rig sessions. To disable it, set `heartbeat=false` in `calcite.properties`.
+
+## Updates and upgrades
+
+Calcite separates same-version updates from cross-version Minecraft upgrades:
+
+- `update` downloads the latest build for your current Minecraft version, verifies its SHA-256 checksum directly against `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, saves the current binary as `calcite.prev`, swaps the new binary in, and hot-restarts without kicking players (on Linux and macOS; Windows renames the running `.exe` and restarts cleanly). Use `update check` for a dry run, `update <tag>` for a specific build, `update rollback` to revert to `calcite.prev`, and `update --plugins` once the plugin store is available.
+- `upgrade` (or `upgrade <version>`) upgrades to a newer Minecraft version (refusing downgrades). By default it snapshots the world folder into `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` skips this), includes plugin upgrades once the plugin store is available (`--no-plugins` skips them), disconnects players with the new version notice, and launches the upgraded binary. Use `upgrade check` to list newer Minecraft versions.
+
+Release discovery reads `https://calcitemc.com/api/releases.json` so servers on shared hosting IPs avoid GitHub's API rate limit, while all archives and checksums are downloaded directly from GitHub Releases. Set `auto-update=off|check|apply` (`check` by default), `auto-update-when=anytime|empty`, and `auto-upgrade=false` in `calcite.properties`.

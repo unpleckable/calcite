@@ -320,13 +320,19 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         return Meal.Used
     }
     if name == "minecraft:small_dripleaf" {
-        // `SmallDripleafBlock`: from its lower half, the upper one's fluid's block set, flags 18,
-        // and a big dripleaf of 2 to 5 drawn grown there, `placeWithRandomHeight`.
-        let low = if (f.get_name(state, String("half")) ?? String()) == "lower" { y } else { y - 1 }
+        // `SmallDripleafBlock`: check `hasOtherHalf` first, then from its lower half set upper to
+        // its fluid's block (flags 18) and grow a big dripleaf of 2 to 5 drawn.
+        let is_lower = (f.get_name(state, String("half")) ?? String()) == "lower"
+        let low = if is_lower { y } else { y - 1 }
         let lower = try level.state(f, x, low, z)
-        let facing = f.get_name(lower, String("facing")) ?? String("north")
         let up = try level.state(f, x, low + 1, z)
-        _ = level.set_block(x, low + 1, z, if f.fluid(up) == WATER_FLUID { f.default_state(f.ids.water) } else { f.default_state(f.ids.air) }, 18)
+        let other = if is_lower { up } else { lower }
+        let want_half = if is_lower { "upper" } else { "lower" }
+        if not f.is(other, block) or (f.get_name(other, String("half")) ?? String()) != want_half {
+            return Meal.No
+        }
+        let facing = f.get_name(lower, String("facing")) ?? String("north")
+        _ = level.set_block(x, low + 1, z, if f.is_source_of(up, WATER_FLUID) { f.default_state(f.ids.water) } else { f.default_state(f.ids.air) }, 18)
         let wanted = 2 + level.next_int_below(4)
         var height = 0
         while height < wanted and try dripleaf_fits(f, level, x, low + height, z) {
@@ -573,7 +579,7 @@ fn place_double<L: BlockAccess + LevelWriter>(f: Facts, level: mut L, plant: u32
     for (dy, half) in [(0, "lower"), (1, "upper")] {
         var s = try f.with_name(plant, String("half"), String(half))
         if f.get_name(s, String("waterlogged")) != none {
-            s = try f.with_bool(s, String("waterlogged"), f.is_water(try level.state(f, x, y + dy, z)))
+            s = try f.with_bool(s, String("waterlogged"), f.fluid_in(try level.state(f, x, y + dy, z), "minecraft:water"))
         }
         _ = level.set_block(x, y + dy, z, s, 2)
     }
@@ -668,7 +674,6 @@ pub fn tree_meal_success(draw: f32) -> bool {
     return f64(draw) < 0.45
 }
 
-
 // `hasSpreadableNeighbourPos`'s test of x, y, z: air, `isEmptyBlock`, where `state` can stay.
 fn spreads_to<L: BlockAccess>(e: Env, level: L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = e
@@ -687,7 +692,7 @@ fn dripleaf_fits<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32
 // `BigDripleafBlock.place` or `BigDripleafStemBlock.place` of `name` at x, y, z facing `facing`,
 // waterlogged where there's water's source, flags 3.
 fn place_dripleaf<L: BlockAccess + LevelWriter>(f: Facts, level: mut L, name: str, x: i32, y: i32, z: i32, facing: String) ! Thrown {
-    let wet = f.fluid(try level.state(f, x, y, z)) == WATER_FLUID
+    let wet = f.is_source_of(try level.state(f, x, y, z), WATER_FLUID)
     var s = f.default_state(try f.named_block(String(name)))
     s = try f.with_bool(s, String("waterlogged"), wet)
     s = try f.with_name(s, String("facing"), facing)

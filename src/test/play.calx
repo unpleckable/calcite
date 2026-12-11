@@ -48,7 +48,7 @@ import server.link.{Link}
 import server.log.{Entry}
 import server.management.{Job}
 import server.rpc.{read_text}
-import server.network.{LoginSettings, Network, StatusInfo, key_ready, spin_after_click, spin_after_close, spin_after_drop, spin_after_pick, spin_slot_swapped, spin_went_to, spin_left}
+import server.network.{LoginSettings, Network, StatusInfo, spin_after_click, spin_after_close, spin_after_drop, spin_after_pick, spin_slot_swapped, spin_went_to, spin_left}
 import server.play.{World, WorldState, display_name}
 import world.clocks.{Clocks}
 import world.containers.{Opening, Part}
@@ -84,7 +84,7 @@ fn check_int(got: i64, want: i64) {
 }
 
 fn core() -> KnownPack {
-    return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
 }
 
 struct CapturePacket {
@@ -156,7 +156,8 @@ fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_
     // Not vanilla's text, which stays out of the repository, but in the same form.
     lang.add("chat.type.text", "%s says %s")
     lang.add("chat.disabled.missingProfileKey", "no key")
-    var network = Network.new(link, status, settings, lang, services, key_ready(rsa.copy()), configuration, world)
+    _ = rsa
+    var network = Network.new(link, status, settings, lang, services, configuration, world)
     // Players new to the world join at the spawn itself, as the rig's servers have them.
     network.set_spawn(flat_spawn(), 0, none)
     return network
@@ -493,7 +494,7 @@ impl Rig {
         self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: none, slot: self.ctx.slot, tx: self.ctx.tx.copy() })
         let at = self.clients.len() - 1
         self.settle()
-        let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+        let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
         self.send(at, packet(intention, State.Handshake))
         return at
     }
@@ -504,7 +505,7 @@ impl Rig {
         self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, own_capture: none, slot: self.ctx.slot, tx: self.ctx.tx.copy() })
         let at = self.clients.len() - 1
         self.settle()
-        let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Status }
+        let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Status }
         self.send(at, packet(intention, State.Handshake))
         self.send(at, packet(ServerboundStatusRequest {}, State.Status))
         let got = self.next(at)
@@ -520,7 +521,7 @@ impl Rig {
         self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: own_capture(self.capture_dir, name), slot: self.ctx.slot, tx: self.ctx.tx.copy() })
         let at = self.clients.len() - 1
         self.settle()
-        let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+        let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
         let net = self.net
         self.clients[at].send(net, packet(intention, State.Handshake))
         self.send(at, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
@@ -913,7 +914,9 @@ fn others(ctx: PlayCtx) {
     let alex = rig.join("Alex")
     check(rig.next(steve).name, "system_chat")
     check(rig.next(steve).name, "player_info_update")
-    check(rig.clients[steve].names(), " bundle_delimiter add_entity set_entity_data bundle_delimiter move_entity_pos set_entity_data waypoint")
+    // In 26.4 `ChunkMap.sendEntityChanges()` runs at tick end after `ServerPlayer.doTick()`,
+    // so Alex's initial `update_attributes` is sent alongside `move_entity_pos` and `set_entity_data` (CAL-1525).
+    check(rig.clients[steve].names(), " bundle_delimiter add_entity set_entity_data bundle_delimiter move_entity_pos set_entity_data update_attributes waypoint")
     check(rig.clients[alex].after(["login", "change_difficulty", "player_abilities", "set_held_slot", "update_recipes", "entity_event", "commands", "recipe_book_settings", "recipe_book_add", "player_position", "server_data"]).name, "player_info_update")
     let them = rig.next(alex)
     check(them.name, "player_info_update")
@@ -1300,6 +1303,9 @@ fn game_modes(ctx: PlayCtx) {
     rig.tick(50)
     check(rig.next(alex).name, "nothing")
     check(rig.logs(), "Player Alex tried to change game mode to selectWorld.gameMode.creative without required permissions|")
+    // In 26.4 `ChunkMap.sendEntityChanges()` runs at tick end after `ServerPlayer.doTick()`
+    // updates Steve's creative interaction-range attributes (CAL-1525).
+    check(rig.next(steve).name, "update_attributes")
     check(rig.next(steve).name, "nothing")
 
     // The console names no player, then every one.
@@ -1327,6 +1333,10 @@ fn game_modes(ctx: PlayCtx) {
     rig.server.command("gamemode creative nobody")
     rig.tick(50)
     check(rig.logs(), "System chat: argument.entity.notfound.player|")
+    // In 26.4 `ChunkMap.sendEntityChanges()` runs at tick end after `ServerPlayer.doTick()`
+    // removes Steve's creative interaction-range attributes from the previous tick's command (CAL-1525).
+    check(rig.next(steve).name, "update_attributes")
+    check(rig.next(steve).name, "nothing")
 
     // F3 and F4.
     rig.send(steve, play(ServerboundChangeGameMode { mode: 1 }))
@@ -1339,8 +1349,8 @@ fn game_modes(ctx: PlayCtx) {
     // Flying, then ten times as fast, which is kept through a change of mode.
     rig.send(steve, play(ServerboundPlayerAbilities { flags: 2 }))
     rig.tick(50)
-    // That tick sends the attributes the change to creative made, as his tracker does the tick
-    // after his own (D375).
+    // `ServerboundChangeGameMode` ran in the previous tick's `tick_connections`, so this tick's
+    // `ServerPlayer.doTick()` + `sendEntityChanges()` sends the creative interaction-range attributes.
     check(rig.next(steve).name, "update_attributes")
     check(rig.next(steve).name, "nothing")
     rig.send(steve, command("calcite flyspeed 10"))
@@ -2131,7 +2141,7 @@ fn load_problems(ctx: PlayCtx) {
     let at = log.find("[net.minecraft.server.network.config.PrepareSpawnTask]") else panic("no serialization errors logged: {log}")
     let rest = log[at..log.len()]
     let line = rest[0..(rest.find("|") ?? rest.len())]
-    check(line, "[net.minecraft.server.network.config.PrepareSpawnTask] Serialization errors:\nServerPlayer['Steve'/1, l='ServerLevel[world]', x=100.50, y=70.00, z=-3.25]:\n  .RootVehicle: Expected field 'Entity' to contain value of type COMPOUND, but got INT\n  Expected field 'Fire' to contain number, but got STRING\n  Expected field 'Health' to contain number, but got STRING\n  Expected field 'XpLevel' to contain number, but got STRING\n  Expected field 'seenCredits' to contain number, but got LIST\n  Failed to decode value '[I;1,2]' from field 'raid_omen_position': Input is not a list of 3 ints\n  Expected list 'ender_pearls' to contain at index 0 value of type COMPOUND, but got INT")
+    check(line, "[net.minecraft.server.network.config.PrepareSpawnTask] Serialization errors:\nServerPlayer['Steve'/1, l='ServerLevel[world]', x=100.50, y=70.00, z=-3.25]:\n  .RootVehicle: [Warning] Expected field 'Entity' to contain value of type COMPOUND, but got INT\n  [Warning] Expected field 'Fire' to contain number, but got STRING\n  [Warning] Expected field 'Health' to contain number, but got STRING\n  [Warning] Expected field 'XpLevel' to contain number, but got STRING\n  [Warning] Expected field 'seenCredits' to contain number, but got LIST\n  [Warning] Failed to decode value '[I;1,2]' from field 'raid_omen_position': Input is not a list of 3 ints\n  [Warning] Expected list 'ender_pearls' to contain at index 0 value of type COMPOUND, but got INT")
     println("ok load problems")
 }
 
@@ -2689,7 +2699,7 @@ fn data_merge_problems(ctx: PlayCtx) {
     let at = log.find("[net.minecraft.server.commands.data.EntityDataAccessor]") else panic("no serialization errors logged: {log}")
     let rest = log[at..log.len()]
     let line = rest[0..(rest.find("|") ?? rest.len())]
-    check(line, "[net.minecraft.server.commands.data.EntityDataAccessor] Serialization errors:\nMarker['Mark'/2, l='ServerLevel[world]', x=1.50, y=70.00, z=2.25]: Expected field 'Fire' to contain number, but got STRING")
+    check(line, "[net.minecraft.server.commands.data.EntityDataAccessor] Serialization errors:\nMarker['Mark'/2, l='ServerLevel[world]', x=1.50, y=70.00, z=2.25]: [Warning] Expected field 'Fire' to contain number, but got STRING")
     rig.server.rcon(String("data merge entity @e[type=minecraft:marker,limit=1] \{Fire:5s\}"))
     _ = rig.server.rcon_reply()
     let fine = rig.logs()

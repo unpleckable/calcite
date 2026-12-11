@@ -67,8 +67,11 @@ import resources.identifier.{Identifier}
 import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, old_lists_removed}
 import server.users.{UserCache}
 import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
-import server.lifecycle.{world_lifecycle}
+import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import server.config.{CalciteConfig, default_text}
+import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_mgmt_tls_unsupported, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
 import server.dashboard.{ToConsole, can_draw, place_of}
@@ -76,7 +79,7 @@ import server.link.{FileRead, Link}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, Style}
 import server.management.{Job, Management, ToManagement, origins_of, valid_secret}
 import server.rpc.{notification}
-import server.network.{LoginSettings, Network, StatusInfo}
+import server.network.{LoginSettings, Network, ReadyFacts, StatusInfo, ready_facts}
 import server.functions.{FunctionFiles}
 import server.flat_settings.{FlatSettings}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
@@ -86,9 +89,9 @@ import server.eula.{EULA_LINK, read_eula}
 import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
-import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, program_path, receive}
-import server.handoff.{hold}
-import server.commands.{RestartAsk}
+import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
+import server.handoff.{Control, hold}
+import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
 import server.crash.{CrashReport, ReportKind, crash_file}
@@ -96,13 +99,14 @@ import server.supervisor.{supervise, supervises}
 import server.watchdog.{Watch, Watchdog}
 import server.text_filter.{TextFilter, from_config as text_filter_of}
 import std.bytes.{hex}
-import std.crypto.{RsaKey, random_bytes}
+import std.crypto.{random_bytes}
 import std.c.{CLibrary}
 import std.env.{args, os}
 import std.fs.{absolute, append, is_file, make_dir_all, read, write}
-import std.net.{Net, Event, NetError, Udp, Waker}
+import std.io.{is_terminal}
+import std.net.{Net, Event, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
-import std.process.{exit, processors}
+import std.process.{Command, exit, processors}
 import std.signal.{Signal, handle, take}
 import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{start_keeper}
@@ -112,7 +116,7 @@ import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import storage.rescue.{JournalSetup, recover, rescue_folder}
+import storage.rescue.{JournalSetup, recover_in, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.symlinks.{AllowList, read_allow_list}
 import storage.world.{WorldFolder, exception as fs_exception, file_date, join, level_path}
@@ -142,15 +146,36 @@ import world.raids.{RaidSeeds, Raids, raids_id}
 import world.tickets.{TicketStorage, saved_id as tickets_id}
 import world.weather.{Weather, saved_id as weather_id}
 
-// Makes the server's key pair, on its own thread, so the server needn't wait for it to listen.
-struct KeyMaker {
-    out: Sender<RsaKey>
+struct AdvancementsMaker {
+    registries: Shared<Registries>
+    unchecked: bool
+    out: Sender<(Shared<Advancements>, List<Entry>)>
 }
 
-impl Task for KeyMaker {
+impl Task for AdvancementsMaker {
     fn run(own self) {
         var out = self.out
-        out.send(RsaKey.generate(1024))
+        if self.unchecked {
+            out.send((Shared(Advancements.of_unchecked(self.registries.value)), List<Entry>()))
+        } else {
+            var logs = List<Entry>()
+            let advs = Shared(Advancements.of(self.registries.value, mut logs))
+            out.send((advs, logs))
+        }
+    }
+}
+
+struct RecipesMaker {
+    registries: Shared<Registries>
+    out: Sender<(Shared<Recipes>, List<Entry>)>
+}
+
+impl Task for RecipesMaker {
+    fn run(own self) {
+        var out = self.out
+        var logs = List<Entry>()
+        let recs = Shared(Recipes.of(self.registries.value, Streams.new(), mut logs))
+        out.send((recs, logs))
     }
 }
 
@@ -219,7 +244,8 @@ fn start_failed(out: mut Log, exception: own String, words: own String) {
         some(path) => error(mut out, "This crash report has been saved to: {path}"),
         none => error(mut out, String("We were unable to save this crash report to disk.")),
     }
-    say(mut out, Level.Info, String("Stopping server"), Look.Words(String("Stopping")))
+    let loc = out.locale()
+    say(mut out, Level.Info, String("Stopping server"), Look.Words(console_stopping(loc)))
     say(mut out, Level.Info, String("Saving worlds"), Look.Quiet)
 }
 
@@ -376,12 +402,14 @@ fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
             out.log("ServerMain", Level.Info, String("4. Set the keystore password via the environment variable 'MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD', or system property 'management.tls.keystore.password', or server property 'management-server-tls-keystore-password'"))
             out.log("ServerMain", Level.Info, String("5. Restart the server to apply the changes."))
             let cause = if keystore.is_empty() { String("TLS is enabled but keystore is not configured") } else { "Supplied keystore is not a file or does not exist: '{keystore}'" }
-            out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words("The management server can't start: {cause}"))
+            let loc = out.locale()
+            out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(console_mgmt_cant_start(loc, cause)))
             return none
         }
         // Vanilla would serve TLS with the keystore's key. Calcite can't: Calx has no TLS
         // server, and nothing that reads a PKCS #12 keystore.
-        out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(String("The management server can't serve TLS in Calcite yet: set management-server-tls-enabled to false")))
+        let loc = out.locale()
+        out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(console_mgmt_tls_unsupported(loc)))
         return none
     }
     let n = match Net.new() {
@@ -450,7 +478,11 @@ fn status_icon(out: mut Log, world_path: String) -> List<u8>? {
 // The status, as vanilla's `buildServerStatus` makes it as the server starts. The network
 // rebuilds it every 5 seconds.
 fn status_info(props: ServerProperties, icon: own List<u8>?) -> StatusInfo {
-    return StatusInfo { enabled: props.enable_status, status: ServerStatus.starting(Component.literal(props.motd), props.max_players, icon), motd: props.motd.copy(), hide_online_players: props.hide_online_players }
+    var status = ServerStatus.starting(Component.literal(props.motd), props.max_players, icon)
+    if not props.status_contact_details.is_empty() {
+        status.contact = some(props.status_contact_details.copy())
+    }
+    return StatusInfo { enabled: props.enable_status, status: status, motd: props.motd.copy(), hide_online_players: props.hide_online_players, legacy_enabled: props.enable_legacy_status }
 }
 
 // calcite.properties, written with each setting at its default where there's none, or `none`
@@ -479,7 +511,8 @@ fn calcite_config(out: mut Log) -> CalciteConfig? {
         main_log(mut out, e)
     }
     let config = CalciteConfig.from(file)
-    if let message = config.problem() {
+    let prob_loc = if config.language != "auto" { Locale.from_setting(config.language.copy(), Locale.En) } else { out.locale() }
+    if let message = config.problem_in(prob_loc) {
         out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
         return none
     }
@@ -582,7 +615,7 @@ fn system_property(arguments: List<String>, name: String) -> String? {
 // jar as it starts, comes from the same data. What they make is kept in the boot cache, which
 // later starts with the same build, data and packs read instead, with the lines loading them
 // logged, so they show as they did (D140). Packs with a link among them aren't kept.
-fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
+fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> (Boot, Shared<Advancements>?, Shared<Recipes>?)? {
     var key: String? = none
     if let stamp = fingerprint(setup) {
         key = some(cache_key(stamp))
@@ -592,7 +625,7 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
             for e in boot.logs {
                 main_log(mut out, e)
             }
-            return some(boot)
+            return some((boot, none, none))
         }
     }
     var lines = List<Entry>()
@@ -621,6 +654,7 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
         },
     }
     let repository = discover(zip, setup, mut allow, mut made)
+    let found_packs = repository.packs.copy()
     let selection = repository.select(setup, mut made)
     let selected = selection.packs.copy()
     let features = selection.features
@@ -641,14 +675,20 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
             return none
         },
     }
-    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: resources.pack_info(), selected: selected, features: features, logs: made, available: available }
+    let packs_info = resources.pack_info()
+    let foreign = has_foreign_entries(registries, packs_info)
+    var adv_logs = List<Entry>()
+    let pre_advs = Shared(Advancements.of(registries, mut adv_logs))
+    var rec_logs = List<Entry>()
+    let pre_recs = Shared(Recipes.of(registries, Streams.new(), mut rec_logs))
+    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: packs_info, selected: selected, features: features, logs: made, available: available, found_packs: found_packs, advancement_logs: adv_logs, recipe_logs: rec_logs, has_foreign: foreign }
     if let k = key {
         match save_boot(cache_path(), k, boot) {
             ok => {},
             err(message) => out.log("ServerMain", Level.Warn, message),
         }
     }
-    return some(boot)
+    return some((boot, some(pre_advs), some(pre_recs)))
 }
 
 // The worldgen data of a world whose packs aren't only vanilla's: each file of `worldgen/` and
@@ -724,14 +764,38 @@ fn baked_stems(stems: JavaHashMap<String, Tag>, data: Shared<Data>?) -> JavaHash
 // `ServerAdvancementManager` puts them in their tree as the world's data loads, and then what
 // reading the functions logged, `function_lines`, as `ServerFunctionLibrary.reload` reads them
 // after that, so after `Loaded N advancements` and before the server is made (CAL-755).
-fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, function_lines: List<Entry>, language: mut Language, world: mut World?, text_filter: mut TextFilter?, out: mut Log) -> Configuration? {
+fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, pre_advs: own Shared<Advancements>?, pre_recs: own Shared<Recipes>?, function_lines: List<Entry>, language: mut Language, world: mut World?, text_filter: mut TextFilter?, out: mut Log) -> Configuration? {
     language = boot.language
     // Shared, not copied, so the generators read items against them too (D367).
     let registries = Shared(boot.registries)
-    var advancement_lines = List<Entry>()
-    let advancements = Shared(Advancements.of(registries.value, mut advancement_lines))
-    for e in advancement_lines {
-        main_log(mut out, e)
+    var adv_task: (Receiver<(Shared<Advancements>, List<Entry>)>, Thread)? = none
+    var rec_task: (Receiver<(Shared<Recipes>, List<Entry>)>, Thread)? = none
+    let have_adv_logs = pre_advs != none or not boot.advancement_logs.is_empty()
+    if pre_advs == none {
+        let rx = Receiver<(Shared<Advancements>, List<Entry>)>()
+        let t = unsafe { Thread.spawn(AdvancementsMaker { registries: registries.copy(), unchecked: not boot.advancement_logs.is_empty(), out: rx.sender() }) }
+        adv_task = some((rx, t))
+    }
+    if pre_recs == none {
+        let rx = Receiver<(Shared<Recipes>, List<Entry>)>()
+        let t = unsafe { Thread.spawn(RecipesMaker { registries: registries.copy(), out: rx.sender() }) }
+        rec_task = some((rx, t))
+    }
+    var advancements: Shared<Advancements>? = pre_advs
+    if have_adv_logs {
+        for e in boot.advancement_logs {
+            main_log(mut out, e)
+        }
+    } else if let pair = adv_task.take() {
+        var rx = pair.0
+        let got = rx.wait()
+        pair.1.join()
+        if let (advs, lines) = got {
+            advancements = some(advs)
+            for e in lines {
+                main_log(mut out, e)
+            }
+        }
     }
     for e in function_lines {
         main_log(mut out, e)
@@ -747,6 +811,7 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     }
     // The Player Safety Service's config throws what it can't read, which stops the server.
     if let exception = filter_failed {
+        join_config_tasks(mut adv_task, mut rec_task)
         out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {exception}")
         return none
     }
@@ -760,26 +825,17 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
         codes = match read_codes("codeofconduct") {
             ok(c) => c,
             err(exception) => {
+                join_config_tasks(mut adv_task, mut rec_task)
                 out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {exception}")
                 return none
             },
         }
     }
     let features = feature_ids(boot.features)
-    match World.load(props, seed, registries.copy(), boot.chat_types, stems, data, Shared(language.copy())) {
-        ok(w) => {
-            // With the advancements, and the recipes, as `finalizeRecipeLoading` finishes them as
-            // the server is made.
-            var made = w
-            var lines = List<Entry>()
-            made.advancements = some(advancements.copy())
-            made.recipes = some(Shared(Recipes.of(registries.value, Streams.new(), mut lines)))
-            for e in lines {
-                main_log(mut out, e)
-            }
-            world = some(made)
-        },
+    var made_world = match World.load(props, seed, registries.copy(), boot.chat_types, stems, data, Shared(language.copy())) {
+        ok(w) => w,
         err(message) => {
+            join_config_tasks(mut adv_task, mut rec_task)
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
             return none
         },
@@ -787,7 +843,57 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     var configuration = Configuration.new("calcite", links, features, registries.value, boot.packs)
     configuration.codes = codes
     configuration.pack = offer
+    if let pair = adv_task.take() {
+        var rx = pair.0
+        let got = rx.wait()
+        pair.1.join()
+        if let (advs, _) = got {
+            advancements = some(advs)
+        }
+    }
+    // With the advancements, and the recipes, as `finalizeRecipeLoading` finishes them as
+    // the server is made.
+    made_world.advancements = some(advancements ?? Shared(Advancements()))
+    match pre_recs {
+        some(recs) => {
+            made_world.recipes = some(recs)
+            for e in boot.recipe_logs {
+                main_log(mut out, e)
+            }
+        },
+        none => {
+            var lines = List<Entry>()
+            var recs = Shared(Recipes())
+            if let pair = rec_task.take() {
+                var rx = pair.0
+                let got = rx.wait()
+                pair.1.join()
+                if let (r, rlines) = got {
+                    recs = r
+                    lines = rlines
+                }
+            }
+            made_world.recipes = some(recs)
+            for e in lines {
+                main_log(mut out, e)
+            }
+        },
+    }
+    world = some(made_world)
     return some(configuration)
+}
+
+fn join_config_tasks(adv_task: mut (Receiver<(Shared<Advancements>, List<Entry>)>, Thread)?, rec_task: mut (Receiver<(Shared<Recipes>, List<Entry>)>, Thread)?) {
+    if let pair = adv_task.take() {
+        var rx = pair.0
+        _ = rx.wait()
+        pair.1.join()
+    }
+    if let pair = rec_task.take() {
+        var rx = pair.0
+        _ = rx.wait()
+        pair.1.join()
+    }
 }
 
 // Errors as DFU joins them into one message, with "; " between.
@@ -1327,9 +1433,13 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
     if let root = saved_root(folder, none, scoreboard_id(), mut link, mut out) {
         var lines = List<Entry>()
         // Its texts and stats' criteria read as vanilla's codecs read them.
-        let items = match world.registries {
-            some(r) => some(ItemCodecs.new(r.copy())),
-            none => none,
+        let items = if Scoreboard.needs_items(root) {
+            match world.registries {
+                some(r) => some(ItemCodecs.new(r.copy())),
+                none => none,
+            }
+        } else {
+            none
         }
         scoreboard = Scoreboard.load_with(root, items, mut lines)
         for e in lines {
@@ -1548,8 +1658,15 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         },
     }
+    // A hot restart's new process started before the old server froze writes nothing till it's
+    // handed the server: the file, written back as vanilla's start does, waits till then, as
+    // the old server may write it meanwhile (CAL-909).
+    let warm_early = not arguments.is_empty() and flag(arguments, "--handoff") != none and arguments.contains("--prewarm")
+    var props_later: Properties? = none
     if replaying == none {
-        if store_properties(mut out, written) and first_start {
+        if warm_early {
+            props_later = some(written.copy())
+        } else if store_properties(mut out, written) and first_start {
             first_files.push(String("server.properties"))
         }
     }
@@ -1580,7 +1697,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         }
         if not eula.agreed {
-            out.write("ServerMain", Level.Info, String("You need to agree to the EULA in order to run the server. Go to eula.txt for more info."), Look.Words("Set eula=true in eula.txt to agree to Minecraft's EULA ({EULA_LINK}), then start the server again"))
+            let eula_loc = if is_terminal() { Locale.detect_system() } else { Locale.En }
+            out.write("ServerMain", Level.Info, String("You need to agree to the EULA in order to run the server. Go to eula.txt for more info."), Look.Words(console_eula_hint(eula_loc, EULA_LINK)))
             return
         }
     }
@@ -1592,10 +1710,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         },
     }
-    // A server its supervisor started again after a crash says so first (CAL-1038).
-    if let report = flag(arguments, "--after-crash") {
-        out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words("Started again after a crash. The crash report is at {report}"))
-    }
     let had_config = is_file("calcite.properties")
     let config = calcite_config(mut out) else return
     if not had_config and is_file("calcite.properties") {
@@ -1606,6 +1720,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     } else if config.console_style == "vanilla" {
         out.set_style(Style.Vanilla)
     }
+    let locale_auto = config.language == "auto"
+    let server_locale = if not locale_auto {
+        Locale.from_setting(config.language.copy(), Locale.En)
+    } else if is_terminal() and replaying == none and not config.rig_gate and config.level_random_seed.is_empty() {
+        Locale.detect_system()
+    } else {
+        Locale.En
+    }
+    out.set_locale(server_locale)
+    // A server its supervisor started again after a crash says so first (CAL-1038).
+    if let report = flag(arguments, "--after-crash") {
+        out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words(console_after_crash(server_locale, report.copy())))
+    }
 
     // Everything from outside goes through the link (D21): the network's, or the input log's
     // when replaying, with no network.
@@ -1615,6 +1742,15 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let gated_fd = i64.parse(flag(arguments, "--gated") ?? String("-1")) ?? -1
     let holder_fd = if gated_fd >= 0 { gated_fd } else { i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1 }
     var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
+    let handoff_flag = flag(arguments, "--handoff")
+    // A pre-warmed hot restart's new process (CAL-909): started while the old server still runs,
+    // it boots as far as what that server won't change, then says it's warm and waits for the
+    // handoff, which comes as the old one freezes.
+    // One that records its inputs takes the handoff first, as without, so its recording has the
+    // world as the old server left it.
+    let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
+    let prewarming = warm_asked and not config.record_inputs
+    var warm_control: Control? = none
     var adoption: Adoption? = none
     var net: Net? = none
     var recorder: Sender<List<u8>>? = none
@@ -1643,18 +1779,38 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         }
         // A program a hot restart started takes the handoff first, as the old server sends it at
         // once (CAL-909).
-        if let fd = flag(arguments, "--handoff") {
-            adoption = receive(i64.parse(fd) ?? -1, holder_fd)
-            if adoption == none {
-                out.log("ServerMain", Level.Error, "Failed to start the minecraft server: there's no handoff to take on the control channel")
-                return
+        if let fd = handoff_flag {
+            if prewarming {
+                // Its lines wait till it has the server, so the log reads as a restart's.
+                warm_control = adopt_control(i64.parse(fd) ?? -1)
+                if warm_control == none {
+                    return
+                }
+                out.hold()
+            } else if warm_asked {
+                let control = adopt_control(i64.parse(fd) ?? -1) else return
+                control.say(String("warm"))
+                let (handed, dropped) = receive_prewarmed(control, holder_fd) else return
+                for d in dropped {
+                    close_socket(d)
+                }
+                adoption = some(handed)
+                if let p = props_later.take() {
+                    _ = store_properties(mut out, p)
+                }
+            } else {
+                adoption = receive(i64.parse(fd) ?? -1, holder_fd)
+                if adoption == none {
+                    out.log("ServerMain", Level.Error, "Failed to start the minecraft server: there's no handoff to take on the control channel")
+                    return
+                }
             }
         }
         // Vanilla reads the console on a thread of its own from the start, and runs what's typed
         // once its loop runs. A hot restart's program starts reading it once the old server, which
         // reads it till then and passes on what's typed, has gone: two reading it at once would
         // each take parts of lines (CAL-909).
-        if adoption == none {
+        if handoff_flag == none {
             _ = start_console(n, config.console_dashboard.copy(), typed.sender(), start, mut out)
         } else {
             restarter.console_later(config.console_dashboard.copy())
@@ -1671,7 +1827,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // the discovery document is fetched while it does.
     let environment = Environment.from_properties(system_property(arguments, "minecraft.api.env"), system_property(arguments, "minecraft.api.discovery.host"))
     // Calcite's style says which services only when they aren't Mojang's own.
-    let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words("Using Mojang's {environment.name} services, from {environment.discovery_url}") }
+    let services_look = if environment.name == "PROD" { Look.Quiet } else { Look.Words(console_services_env(server_locale, environment.name.copy(), environment.discovery_url.copy())) }
     out.write("ServerMain", Level.Info, "Environment: {environment.to_string()}", services_look)
     var services = Services.new(environment)
     var fetched = List<Entry>()
@@ -1704,7 +1860,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var management: Managing? = none
     // A hot restart's program starts it once the old server, which has its port, has gone
     // (CAL-909).
-    if managed and replaying == none and adoption == none {
+    if managed and replaying == none and handoff_flag == none {
         if let n = net {
             let started = start_management(written, n, mut out) else return
             management = some(started)
@@ -1724,7 +1880,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if replaying == none {
         var opened = List<Entry>()
         var failed: String? = none
-        match WorldFolder.open(universe.copy(), level_id.copy(), mut opened) {
+        // Pre-warming, the old server holds its lock till it hands the server over.
+        match WorldFolder.open_with(universe.copy(), level_id.copy(), prewarming, mut opened) {
             ok(f) => folder = some(f),
             err(message) => failed = some(message),
         }
@@ -1740,12 +1897,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // the world, before anything of it is read, so it's read as if it had been saved (CAL-1039).
     // A hot restart's new process leaves it, as the old server may yet run on.
     let rescue_level = if level_id.is_empty() { String("world") } else { level_id.copy() }
-    if adoption == none {
+    if handoff_flag == none {
         if let f = folder {
             var recovered = List<Entry>()
             let now = unsafe { Timestamp.now() }
             let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
-            _ = recover(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), mut recovered)
+            _ = recover_in(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
             for e in recovered {
                 main_log(mut out, e)
             }
@@ -1762,10 +1919,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var stop: (Level, String)? = none
     // A hot restart's program refuses a world it would upgrade on disk, which the old server, as
     // it may yet run on, still has open, before it touches it (CAL-909).
-    let adopting = match adoption {
-        some(_) => true,
-        none => false,
-    }
+    let adopting = handoff_flag != none
     // What the upgrade tells the management server's clients, sent once it's done (CAL-1170).
     var upgrade_notes = List<UpgradeNote>()
     if let held = folder.take() {
@@ -1883,6 +2037,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
     }
     let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags }
+    // The generator's settings level.dat held as the boot read it, which a pre-warmed hot restart's
+    // new process checks are the same once the old server's frozen (CAL-909).
+    let booted_gen = older_gen.copy()
     var allow = AllowList.nothing()
     if let f = folder {
         allow = f.allow.copy()
@@ -1890,7 +2047,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         var unlogged = List<Entry>()
         allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
     }
-    let boot = load_data(setup, mut allow, mut out) else return
+    let (boot, pre_advs, pre_recs) = load_data(setup, mut allow, mut out) else return
+    let found_packs = boot.found_packs.copy()
     // What the world generates from: its packs' data, if it has packs of its own (CAL-92), and
     // their functions (D567).
     var function_lines = List<Entry>()
@@ -1987,12 +2145,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let stems = baked_stems(gen_settings.dimensions, world_data)
     // What a crash report says of the server that doesn't change as it runs, `fillSystemReport`'s
     // (CAL-507), with the world's lifecycle as its dimensions and packs make it (CAL-1131).
-    let lifecycle = world_lifecycle(stems, boot.registries, boot.packs)
+    let lifecycle = world_lifecycle_with(stems, boot.has_foreign)
     let (before_players, after_players) = report_details(packs_shown ?? boot.selected.enabled.join(", "), boot.available.copy(), lifecycle, boot.features, seed, options)
     var language = Language.empty()
     var loaded_world: World? = none
     var text_filter: TextFilter? = none
-    let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, function_lines, mut language, mut loaded_world, mut text_filter, mut out) else return
+    let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, pre_advs, pre_recs, function_lines, mut language, mut loaded_world, mut text_filter, mut out) else return
     var world = loaded_world else return
     if let d = world_data {
         world.set_data(d)
@@ -2051,6 +2209,93 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 context.io_report = some(IoReport { level: level_id.copy(), dimension: id, processors: cpus })
                 world.dims[d].context = some(context)
             }
+        }
+    }
+    // A pre-warmed new process has booted as far as what the old server doesn't change while it
+    // runs: it says it's warm and waits for the handoff, which the old one sends once it's
+    // frozen and saved, then takes the world's folder and reads level.dat again, as the freeze
+    // left it (CAL-909). The data packs, features and generator's settings the boot read of it
+    // are the same, or it can't go on with what it made of them, and the old server runs on.
+    var warm_facts: ReadyFacts? = none
+    if let control = warm_control.take() {
+        // What the players' items and the mobs around them are read with, made now rather
+        // than after the old server's frozen, natural spawning's block facts among them.
+        _ = world.natural_ready()
+        warm_facts = some(ready_facts(world.registries, language))
+        control.say(String("warm"))
+        let got = receive_prewarmed(control, holder_fd) else {
+            // Told it's not wanted, or the old server's gone: it ends without a trace.
+            out.discard()
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            return
+        }
+        let (handed, dropped) = got
+        // The sockets of players who left as it warmed, which the old server closed.
+        for fd in dropped {
+            close_socket(fd)
+        }
+        adoption = some(handed)
+        out.release()
+        if let p = props_later.take() {
+            _ = store_properties(mut out, p)
+        }
+        var warm_problem: String? = none
+        if let held = folder.take() {
+            var f = held
+            match f.relock() {
+                ok => {},
+                err(e) => warm_problem = some(e),
+            }
+            if warm_problem == none {
+                var lines = List<Entry>()
+                match reread_level(mut f, mut lines) {
+                    ok(data) => {
+                        let parsed = LevelData.parse(data)
+                        let packs = parsed.packs.copy() ?? DataPacks { enabled: ["vanilla"], disabled: [] }
+                        var gen: JavaHashMap<String, Tag>? = none
+                        if data.contains("WorldGenSettings") {
+                            if let Tag.Compound(g) = data["WorldGenSettings"] {
+                                gen = some(g.copy())
+                            }
+                        }
+                        if init or packs.enabled != setup.config.enabled or packs.disabled != setup.config.disabled or parsed.features != setup.features or not same_gen(gen, booted_gen) {
+                            warm_problem = some(String("the world's data packs, features or generator settings changed as the new process started"))
+                        } else if let booted = level_data.take() {
+                            // As the boot made it: the packs and features it loaded, and the
+                            // difficulty server.properties gives, unless it's hardcore.
+                            var fresh = parsed.copy()
+                            fresh.packs = booted.packs.copy()
+                            fresh.features = booted.features
+                            fresh.difficulty.difficulty = booted.difficulty.difficulty
+                            if fresh.difficulty.hardcore {
+                                fresh.difficulty.difficulty = Difficulty.Hard
+                            }
+                            spawn = parsed.spawn.copy()
+                            level_name = parsed.name.copy()
+                            level_data = some(fresh)
+                        }
+                    },
+                    err(e) => warm_problem = some(e),
+                }
+                for e in lines {
+                    main_log(mut out, e)
+                }
+            }
+            folder = some(f)
+        }
+        if let why = warm_problem {
+            if let a = adoption.take() {
+                a.give_up(why.copy())
+            }
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {why}")
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            return
         }
     }
     // `--forceUpgrade` and `--recreateRegionFiles`, as `Main.forceUpgrade` runs before the server
@@ -2127,13 +2372,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         rate_limit: props.rate_limit,
         login_throttle: config.login_throttle,
         restart_transfer_address: config.restart_transfer_address.copy(),
-    }
-    // Vanilla makes the key pair here, before it listens. Calcite starts making it, and lets the
-    // first online login wait for it. A replay has the recording's.
-    say(mut out, Level.Info, "Generating keypair", Look.Quiet)
-    let keys = Receiver<RsaKey>()
-    if replaying == none {
-        _ = unsafe { Thread.spawn(KeyMaker { out: keys.sender() }) }
+        allowed_connection_ids: props.allowed_connection_ids.copy(),
+        key_rotation_period_seconds: props.key_rotation_period_seconds,
     }
     let world_view = world.settings.server_view()
     // Each dimension's chunks are read from its region files, as its `ChunkMap` reads them: the
@@ -2157,11 +2397,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         some(s) => if s == "minecraft:large_biomes" { "large_biomes" } else if s == "minecraft:amplified" { "amplified" } else { "normal" },
     }
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
-    var network = Network.new(link, status_info(props, none), settings, language, services, keys, configuration, world)
+    var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
+    network.set_locale(server_locale, locale_auto)
+    if let facts = warm_facts.take() {
+        network.take_facts(facts)
+    }
     network.set_restart_into_from_rcon(config.restart_into_from_rcon)
     // The packs the repository has from the start, as `configurePackRepository` found them, till
     // `/reload` or `datapack list` finds them again (CAL-1178).
-    network.find_packs_at_start()
+    if not found_packs.is_empty() {
+        network.set_known_packs(found_packs)
+    } else {
+        network.find_packs_at_start()
+    }
     // What crashed the server before is kept out of the world as it loads, and after a crash
     // what its report names is added first (CAL-1045). The crash rig's `--crash-test
     // entity=NAME` has the entity named that panic in its tick.
@@ -2223,6 +2471,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     network.set_idle_timeout(props.player_idle_timeout, kept_properties)
     network.set_text_filter(text_filter)
+    network.configure_profiler(config.profile_upload, config.profile_url.copy(), config.profile_spike_ms)
     let entity_trace = flag(arguments, "--entity-trace")
     if entity_trace != none {
         network.trace_entities()
@@ -2273,7 +2522,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // Then the rescue journal, on the saver's thread and each entity thread, once the world's open
     // (CAL-1039, CAL-1040). A replay has no folder, and no journal.
     if config.rescue_journal and folder != none {
-        let journal = JournalSetup { folder: rescue_folder(universe.copy(), rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: hex(random_bytes(16)), started_ms: unsafe { Timestamp.now() }.unix_ms, prefix: String("journal") }
+        let journal = JournalSetup { folder: rescue_folder(universe.copy(), rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: hex(random_bytes(16)), started_ms: unsafe { Timestamp.now() }.unix_ms, prefix: String("journal"), locale: server_locale }
         network.open_journal(journal, config.rescue_interval_ticks)
     }
     // Then each level's saved tickets are activated, and the first tick waits for the chunks
@@ -2288,7 +2537,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
     let port = u16.try_from(props.server_port) ?? 0
     if port == 0 and props.server_port != 0 {
-        say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on port {props.server_port}: a port is from 0 to 65535"))
+        say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_bad_port(server_locale, props.server_port)))
         say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
         say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
         failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
@@ -2312,7 +2561,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 network.set_listen_port(bound)
             },
             err(e) => {
-                say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
+                say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_cant_listen(server_locale, place.copy(), bind_words(e))))
                 say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
                 say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
                 failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
@@ -2428,6 +2677,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     // A hot restart's program: the players readied and taken over, then the management server,
     // whose port the old one freed as it said go (CAL-909).
+    let carried = adoption != none
     if let a = adoption.take() {
         var taking = a
         // Settings the management server can't start with fail the restart before the players
@@ -2449,9 +2699,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                         network.stop_listening_on(listening)
                         restarter.port = bound
                         network.set_listen_port(bound)
-                        say(mut out, Level.Info, "server-port changed: listening on {bound} from now on, where it was {listening}", Look.Plain)
+                        say(mut out, Level.Info, log_restart_port_changed(server_locale, bound, listening), Look.Plain)
                     },
-                    err(e) => say(mut out, Level.Warn, "server-port changed to {wanted}, which can't be listened on ({bind_words(e)}), so the server stays on {listening}", Look.Plain),
+                    err(e) => say(mut out, Level.Warn, log_restart_port_change_failed(server_locale, wanted, bind_words(e), listening), Look.Plain),
                 }
             }
         }
@@ -2477,7 +2727,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                         network.set_management(some(started.to.copy()), some(started.waker), heartbeat, props.gamemode)
                         management = some(started)
                     },
-                    none => out.log("ServerMain", Level.Error, String("The management server didn't start after the restart, so the server runs on without it")),
+                    none => out.log("ServerMain", Level.Error, log_restart_mgmt_failed(server_locale)),
                 }
             }
         }
@@ -2510,7 +2760,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // the start (CAL-170).
     network.save_everything()
     network.server_started()
-    let accounts =if config.velocity_forwarding { Accounts.Velocity } else if props.online_mode { Accounts.Online } else { Accounts.Offline }
+    // And a hot restart's players, each joined this process as a login joins them (CAL-909).
+    if carried {
+        network.rejoined_notes()
+    }
+    let accounts = if config.velocity_forwarding { Accounts.Velocity } else if props.online_mode { Accounts.Online } else { Accounts.Offline }
     out.show_card(Card {
         version: game_version(),
         took: millis(took),
@@ -2528,8 +2782,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         network.set_status(status_info(props, icon))
     }
 
+    let cli_profile = flag(arguments, "--profile")
+    if let p = cli_profile.copy() {
+        network.start_cli_profile(p)
+    }
+
     if let path = replaying {
         try replay(mut network, path, mut out)
+        if let saved = network.finish_cli_profile() {
+            info(mut out, "Wrote replay profile to {saved}")
+        }
         return
     }
     // The watchdog, as `initServer` starts it last where `max-tick-time` is more than 0
@@ -2541,7 +2803,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // With `crash-messages`, players who join in the next 2 minutes are told the server was
         // started again after a crash.
         if config.crash_messages and flag(arguments, "--after-crash") != none {
-            network.notice_after_crash(Component.literal(config.crash_message_back.copy()), unsafe { Timestamp.now() }.unix_ms + 120000)
+            network.notice_after_crash_text(config.crash_message_back.copy(), unsafe { Timestamp.now() }.unix_ms + 120000)
         }
     }
     if props.max_tick_time > 0 {
@@ -2561,7 +2823,25 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // (CAL-909), and its holder, where there is one, hears its signals.
     restarter.folder = folder.take()
     restarter.watch_holder(net!)
-    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut out)
+    var heartbeat: Heartbeat? = none
+    if config.heartbeat and not config.rig_gate and config.level_random_seed.is_empty() and not heartbeat_suppressed_by_env() {
+        say(mut out, Level.Info, console_heartbeat(server_locale, HEARTBEAT_URL), Look.Plain)
+        heartbeat = some(Heartbeat.start(String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
+    }
+    let update_exe = restarter.target_program(config.restart_binary.copy())
+    let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
+    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale))
+    var cold_exec = false
+    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    if let saved = network.finish_cli_profile() {
+        info(mut out, "Wrote profile to {saved}")
+    }
+    if let u = updater.take() {
+        u.stop()
+    }
+    if let h = heartbeat.take() {
+        h.stop()
+    }
     // A hot restart's program that stops while the old server waits to see it run tells it so, so
     // it lets go rather than take the server back (CAL-909).
     restarter.say_stopping()
@@ -2597,6 +2877,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     // The holder, where one holds the server's place, ends with it (CAL-909).
     restarter.say_exit(net!, 0)
+    if cold_exec {
+        let loc = out.locale()
+        say(mut out, Level.Info, log_launch_upgraded(loc, update_exe.copy()), Look.Plain)
+        match Command.new(update_exe).args(restarter.clean_args()).spawn() {
+            ok(_) => {},
+            err(e) => say(mut out, Level.Error, log_launch_updated_failed(loc, "{e}"), Look.Plain),
+        }
+    }
 }
 
 // Runs RCON's commands that came, one at a time, between ticks, as vanilla's server thread runs
@@ -2657,7 +2945,7 @@ fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut S
     var events = List<Event>()
     let begin = unsafe { Instant.now() }.nanos_since(start)
     var log = LoadLog.new(network, begin / 1000000, mut out)
-    var next = begin + network.tick_nanos()
+    var next = begin
     while not network.ready() {
         let before = unsafe { Instant.now() }.nanos_since(start)
         let wait = if next > before { i64.wrap((next - before + 999999) / 1000000) } else { 0 }
@@ -2790,10 +3078,12 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
+    var waiting_empty_update: String? = none
+    var update_restart_pending = false
     var timed = match bar {
         some(_) => true,
         none => tick_times != none,
@@ -2912,10 +3202,82 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 rpc_jobs = some(queue)
             }
             network.management_turn()
+            // Sync live console/RCON `calcite language` changes to the log, dashboard, and updater.
+            if let new_loc = network.take_locale_changed() {
+                out.set_locale(new_loc)
+                if let u = updater.take() {
+                    var up = u
+                    up.send(UpdateMsg.SetLocale(new_loc))
+                    updater = some(up)
+                }
+            }
+            // Forward `update` / `upgrade` commands to the background updater and apply ready
+            // events (CAL-1544, CAL-1545).
+            if let u = updater.take() {
+                var up = u
+                if let ask = network.take_update() {
+                    match ask {
+                        UpdateAsk.Check => up.send(UpdateMsg.CheckUpdate),
+                        UpdateAsk.Rollback => up.send(UpdateMsg.Rollback),
+                        UpdateAsk.Apply(tag, include_plugins, force) => up.send(UpdateMsg.ApplyUpdate { tag: tag, include_plugins: include_plugins, force: force }),
+                    }
+                }
+                if let ask = network.take_upgrade() {
+                    match ask {
+                        UpgradeAsk.Check => up.send(UpdateMsg.CheckUpgrade),
+                        UpgradeAsk.Apply(ver, backup, include_plugins, force) => up.send(UpdateMsg.ApplyUpgrade { target_version: ver, backup: backup, include_plugins: include_plugins, force: force }),
+                    }
+                }
+                while let ev = up.next_event() {
+                    match ev {
+                        UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
+                        UpdateEvent.ReadyHotRestart { tag, commit: _, auto } => {
+                            let loc = out.locale()
+                            if os() == "windows" {
+                                if auto and auto_update_when == "empty" and network.players_online() > 0 {
+                                    waiting_empty_update = some(tag.copy())
+                                    say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), false), Look.Plain)
+                                } else {
+                                    cold_exec = true
+                                    network.stop_for_update()
+                                }
+                            } else if auto and auto_update_when == "empty" and network.players_online() > 0 {
+                                waiting_empty_update = some(tag.copy())
+                                say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), true), Look.Plain)
+                            } else {
+                                update_restart_pending = true
+                                network.ask_restart(RestartAsk.Here)
+                            }
+                        },
+                        UpdateEvent.ReadyColdUpgrade { target_version, tag: _, reason: _ } => {
+                            cold_exec = true
+                            network.stop_for_upgrade_version(target_version)
+                        },
+                    }
+                }
+                updater = some(up)
+            }
+            if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 {
+                let tag = waiting_empty_update.take() ?? String()
+                let loc = out.locale()
+                if os() == "windows" {
+                    say(mut out, Level.Info, updater_empty_restarting(loc, tag.copy(), false), Look.Plain)
+                    cold_exec = true
+                    network.stop_for_update()
+                } else {
+                    say(mut out, Level.Info, updater_empty_restarting(loc, tag.copy(), true), Look.Plain)
+                    update_restart_pending = true
+                    network.ask_restart(RestartAsk.Here)
+                }
+            }
             // A hot restart asked for runs between ticks, the watchdog told it's no stuck tick; where
             // the server runs on after it, its next tick's a tick from then (CAL-909). One asked for
             // while this server is still the new process of the last, and the old one is still there
             // to take it back, waits till the old one's gone.
+            // One that stops before the new process warming for its restart is warm lets it go.
+            if network.stopping() and restarter.prewarming() {
+                restarter.cancel_prewarm()
+            }
             if network.stopping() or not restarter.can_restart() {
                 // Kept asked for.
             } else if let ask = network.take_restart() {
@@ -2925,6 +3287,34 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     watch = some(s)
                 }
                 restarter.restart(ask, net, mut network, mut rcon, mut query, start, mut console, mut out)
+                if update_restart_pending and not restarter.prewarming() and not network.stopping() {
+                    update_restart_pending = false
+                    let loc = out.locale()
+                    match rollback_binary(update_exe.copy()) {
+                        ok(_) => say(mut out, Level.Warn, updater_start_rolled_back(loc, false), Look.Plain),
+                        err(e) => say(mut out, Level.Error, updater_start_rollback_failed(loc, false, e), Look.Plain),
+                    }
+                }
+                next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
+                last_warning = next
+            }
+            // A new process warming for a restart asked for, which ran on till it's warm: the restart
+            // runs now, between ticks as one asked for does (CAL-909).
+            if restarter.prewarm_ready() {
+                if let w = watch.take() {
+                    var s = w
+                    s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
+                    watch = some(s)
+                }
+                restarter.restart_prewarmed(net, mut network, mut rcon, mut query, start, mut console, mut out)
+                if update_restart_pending and not network.stopping() {
+                    update_restart_pending = false
+                    let loc = out.locale()
+                    match rollback_binary(update_exe.copy()) {
+                        ok(_) => say(mut out, Level.Warn, updater_start_rolled_back(loc, true), Look.Plain),
+                        err(e) => say(mut out, Level.Error, updater_start_rollback_failed(loc, true, e), Look.Plain),
+                    }
+                }
                 next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
                 last_warning = next
             }
@@ -2954,7 +3344,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     let behind = now - next
                     if behind > 1000000000 + 20 * step and (last_warning == 0 or next - last_warning >= 10000000000 + 100 * step) {
                         let ticks = behind / step
-                        say(mut out, Level.Warn, "Can't keep up! Is the server overloaded? Running {behind / 1000000}ms or {ticks} ticks behind", Look.Words("{behind / 1000000} ms behind, so {ticks} ticks are skipped. Is the machine too busy?"))
+                        let loc = out.locale()
+                        say(mut out, Level.Warn, "Can't keep up! Is the server overloaded? Running {behind / 1000000}ms or {ticks} ticks behind", Look.Words(console_overload(loc, behind / 1000000, ticks)))
                         next += ticks * step
                         last_warning = next
                     }
@@ -3111,5 +3502,47 @@ fn record(network: mut Network, recorder: mut Sender<List<u8>>?) {
         var pieces = to
         pieces.send(network.take_log())
         recorder = some(pieces)
+    }
+}
+
+// The world's level.dat read again by a pre-warmed hot restart's new process, once the old server
+// has frozen and saved it, as the boot reads it (CAL-909): its data, fixed as this build reads it,
+// or why it can't be read. One this build would upgrade can't be, as the boot found before.
+fn reread_level(f: mut WorldFolder, lines: mut List<Entry>) -> JavaHashMap<String, Tag> ! String {
+    if not f.has_level() {
+        fail String("the world's level.dat is gone")
+    }
+    let now = unsafe { Timestamp.now() }
+    let data = f.load_level(now.date_time(unsafe { now.local_offset() }), mut lines) else {
+        fail String("the world's level.dat can't be read")
+    }
+    match openable(data) {
+        ok(Openable.Yes) => {},
+        ok(_) => {
+            fail String("the world's level.dat is of another version")
+        },
+        err(message) => {
+            fail message
+        },
+    }
+    if needs_file_fixing(data) {
+        fail String("This build would upgrade the world's files, which the old server still has open: stop the server and start this build to upgrade them")
+    }
+    var notes = List<UpgradeNote>()
+    return try fix_world(mut f, data, now.unix_ms, mut lines, mut notes)
+}
+
+// Whether the generator's settings level.dat holds, `WorldGenSettings`, are the same in `a` and `b`.
+fn same_gen(a: own JavaHashMap<String, Tag>?, b: own JavaHashMap<String, Tag>?) -> bool {
+    return match (a, b) {
+        (none, none) => true,
+        (some(x), some(y)) => {
+            var left = List<u8>()
+            Tag.Compound(x.copy()).write_unnamed(mut left)
+            var right = List<u8>()
+            Tag.Compound(y.copy()).write_unnamed(mut right)
+            left == right
+        },
+        _ => false,
     }
 }

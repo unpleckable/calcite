@@ -28,7 +28,7 @@ import server.log.{Entry}
 import world.pos.{BlockPos}
 
 /// The index of the built-in `block_entity_type` registry among `builtin_names`.
-const BLOCK_ENTITY_TYPES: usize = 10
+const BLOCK_ENTITY_TYPES: usize = 11
 
 /// The `block_entity_type` registry's IDs by name, as the built-in registry has them.
 pub fn block_entity_ids() -> OpenHashMap<String, i32> {
@@ -133,7 +133,7 @@ pub fn load_static(saved: Tag, pos: BlockPos, state: String, made: String?, ids:
 /// Whether a saved block entity's `id` is `DUMMY`, as `promotePendingBlockEntity` reads it,
 /// `getStringOr("id", "")` (CAL-817).
 pub fn is_dummy(saved: Tag) -> bool {
-    let tags = compound_of(saved) else return false
+    let Tag.Compound(tags) = saved else return false
     return text_at(tags, "id") == some(String("DUMMY"))
 }
 
@@ -141,7 +141,7 @@ pub fn is_dummy(saved: Tag) -> bool {
 /// till it's needed, `setBlockEntityNbt`: as `getBooleanOr` reads it, any number whose
 /// `byteValue` isn't 0 (CAL-851).
 pub fn kept_packed(saved: Tag) -> bool {
-    let tags = compound_of(saved) else return false
+    let Tag.Compound(tags) = saved else return false
     if not tags.contains("keepPacked") {
         return false
     }
@@ -472,6 +472,37 @@ pub fn slots_dropped(saved: Tag) -> i32 {
         }
     }
     return 0
+}
+
+/// The block entity tag `saved` as `preRemoveSideEffects` leaves it before `Block.playerDestroy`
+/// calls `getDrops` (CAL-1434): containers whose items were spilled by `Containers.dropContents`
+/// have `Items` (or `item` on decorated pots) and any unpacked `LootTable` / `LootTableSeed`
+/// cleared; a jukebox has its `RecordItem` cleared by `popOutTheItem`; shulker boxes, beehives,
+/// and lecterns keep their saved tags intact.
+pub fn be_after_pre_remove(saved: Tag) -> Tag {
+    let kind = kind_of(saved) else return saved.copy()
+    let Tag.Compound(tags) = saved else return saved.copy()
+    if kind == "minecraft:jukebox" {
+        if not tags.contains("RecordItem") and not tags.contains("ticks_since_song_started") {
+            return Tag.Compound(tags.copy())
+        }
+        var out = tags.copy()
+        _ = out.remove("RecordItem")
+        _ = out.remove("ticks_since_song_started")
+        return Tag.Compound(out)
+    }
+    if slots_dropped(Tag.Compound(tags.copy())) == 0 {
+        return Tag.Compound(tags.copy())
+    }
+    var out = tags.copy()
+    _ = out.remove("LootTable")
+    _ = out.remove("LootTableSeed")
+    if kind == "minecraft:decorated_pot" {
+        _ = out.remove("item")
+    } else {
+        _ = out.remove("Items")
+    }
+    return Tag.Compound(out)
 }
 
 /// `BlockEntity.getPosFromTag` of the block entity `saved`, read from the chunk at `cx`, `cz`

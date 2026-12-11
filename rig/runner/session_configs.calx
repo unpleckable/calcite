@@ -1006,7 +1006,7 @@ fn watched(props: List<(str, str)>, scenario: str, name: str, rules: own List<Ru
 
 /// The End's dragon fight, as vanilla saves it.
 fn fight(data: str) -> Tag {
-    return session_data.snbt("\{data: \{{data}\}, DataVersion: 5023\}")
+    return session_data.snbt("\{data: \{{data}\}, DataVersion: 5136\}")
 }
 
 const FIGHT_FILE: str = "minecraft/the_end/ender_dragon_fight"
@@ -1392,6 +1392,36 @@ fn more_configs(out: mut LinkedMap<String, Config>) {
     var cal1459_pair = duel.copy().running(["cal1459-pair"]).with_ops(["Bot"])
     cal1459_pair.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
     out.insert(String("cal1459-pair"), cal1459_pair)
+    // Round 37 vehicles-leads parity: TNT minecart tick_end blasts when already removed, deferred give_back_boat/give_back_cart remove order & EXPLODE UUID, and multi-player dying/void Happy Ghast per-rider ordering (CAL-1481).
+    var cal1481_vehicles = duel.copy().running(["cal1481-vehicles"]).with_ops(["Bot"]).taped()
+    cal1481_vehicles.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1481-vehicles"), cal1481_vehicles)
+    // Round 39 commands-advancements parity: lethal Over-Overkill / Iron Golem damage / Squid &
+    // Glow Squid squirt + 30 ink ordering, TargetBlock has_events flush before Bullseye, and
+    // hurt_player hurt/Thorns sound flush before story/deflect_arrow (CAL-1487).
+    var cal1487_hurt_advancements = duel.copy().running(["cal1487-hurt-advancements"]).with_ops(["Bot"])
+    cal1487_hurt_advancements.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1487-hurt-advancements"), cal1487_hurt_advancements)
+    // Round 39 movement #1-#2 & items-inventory #1: Shulker (`body.still`) zero velocity across
+    // Slime Block piston push, bubble columns, and fishing hook pull; and `Entities.pull_entity`
+    // skipping pull velocity on player-steered `Entity.Mob` mounts (saddled Horse, stick-steered
+    // Pig/Strider, with unsaddled/unsteered/Minecart contrasts) (CAL-1488).
+    var cal1488_shulker_hook_pull = duel.copy().running(["cal1488-shulker-hook-pull"]).with_ops(["Bot"])
+    cal1488_shulker_hook_pull.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1488-shulker-hook-pull"), cal1488_shulker_hook_pull)
+    // Round 40 worldgen-spawning #1 parity: PlayerSpawnFinder.getLevelRespawnPos live dynamic
+    // top_full on an open vs closed horizontal ShulkerBoxBlock (CAL-1495).
+    var cal1495_respawn_shulker = duel.copy().running(["cal1495-respawn-shulker"]).with_ops(["Bot"])
+    cal1495_respawn_shulker.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1495-respawn-shulker"), cal1495_respawn_shulker)
+    // Round 40 commands-advancements #1 parity: `Network.arrow_hits` flushing `grants_due_slots()`
+    // right after `hurt_player_by` puts `con` back so PvP `PLAYER_HURT_ENTITY`
+    // (`adventure/shoot_arrow` / `adventure/throw_trident`) broadcasts before `arrow_post_attack`,
+    // `arrow_effects`, `PLAY_ARROW_HIT_SOUND`, `KILLED_BY_ARROW`, hit sound, and arrow discard
+    // (CAL-1496).
+    var cal1496_pvp_arrows = duel.copy().running(["cal1496-pvp-arrows"]).with_ops(["Bot"]).taped()
+    cal1496_pvp_arrows.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1496-pvp-arrows"), cal1496_pvp_arrows)
     // The bot letting a spyglass go, which Mate hears and the bot doesn't, and using a brush at the
     // air (CAL-1353).
     var spyglass_swap = duel.copy().running(["spyglass-swap"]).with_ops(["Bot"])
@@ -2783,14 +2813,14 @@ fn end_configs(out: mut LinkedMap<String, Config>) {
     // the spawner's draw 3 times in 4, not 1 in 2 as on normal.
     var nightmares = end.copy()
     nightmares.props = [(String("difficulty"), String("hard"))]
-    out.insert(String("nightmares"), nightmares.with_stats(#"{"stats": {"minecraft:custom": {"minecraft:time_since_rest": 2000000}}, "DataVersion": 5023}"#).running(["nightmares"]))
+    out.insert(String("nightmares"), nightmares.with_stats(#"{"stats": {"minecraft:custom": {"minecraft:time_since_rest": 2000000}}, "DataVersion": 5136}"#).running(["nightmares"]))
     // `nightmares` on normal, where the phantom spawner's draw against the difficulty fails, and
     // the spear of the zombie riding a zombie horse that natural spawning made stabs a mob as it
     // charges the bot (CAL-200).
-    out.insert(String("nightmares-normal"), end.copy().with_stats(#"{"stats": {"minecraft:custom": {"minecraft:time_since_rest": 2000000}}, "DataVersion": 5023}"#).running(["nightmares"]))
+    out.insert(String("nightmares-normal"), end.copy().with_stats(#"{"stats": {"minecraft:custom": {"minecraft:time_since_rest": 2000000}}, "DataVersion": 5136}"#).running(["nightmares"]))
     // `nightmares-normal` with the monsters let spawn by the difficulty set to hard, whose
     // `setDifficulty` calls `updateMobSpawningFlags`, not by `spawn_monsters` (CAL-751).
-    out.insert(String("spawn-flags"), end.copy().with_stats(#"{"stats": {"minecraft:custom": {"minecraft:time_since_rest": 2000000}}, "DataVersion": 5023}"#).running(["spawn-flags"]))
+    out.insert(String("spawn-flags"), end.copy().with_stats(#"{"stats": {"minecraft:custom": {"minecraft:time_since_rest": 2000000}}, "DataVersion": 5136}"#).running(["spawn-flags"]))
     out.insert(String("agelock"), end.copy().running(["agelock"]))
     out.insert(String("farm-16"), end.copy().running(["farm-16"]))
     out.insert(String("saddles"), end.copy().running(["saddles"]))
@@ -3606,7 +3636,7 @@ fn end_configs(out: mut LinkedMap<String, Config>) {
     out.insert(String("end-exit-within"), end.copy().running(["end-exit-within"]))
     // A player saved by 1.20.4 joining, upgraded as it loads: its attributes, inventory and
     // ender chest read and saved again (CAL-1122). Then joining again, from what each server
-    // saved, its armor and off hand still worn, its data saved at 26.3's version and as
+    // saved, its armor and off hand still worn, its data saved at 26.4's version and as
     // `saveWithoutId` writes it (CAL-1135).
     var old_player = end.copy().running(["old-player", "old-player-back"]).comparing(["seenCredits", "respawn", "Health", "foodLevel", "active_effects", "DataVersion", "OnGround", "Invulnerable", "HurtTime", "FallFlying", "Brain", "HurtByTimestamp"])
     old_player.player = some(session_data.old_player())
@@ -4178,7 +4208,7 @@ fn end_configs(out: mut LinkedMap<String, Config>) {
     var cal1433_world = end.copy().running(["cal1433-world"])
     cal1433_world.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
     out.insert(String("cal1433-world"), cal1433_world)
-    // Vanilla 26.3 `handleUseItemOn` parity on awaiting teleport, outside world border, and
+    // Vanilla 26.4 `handleUseItemOn` parity on awaiting teleport, outside world border, and
     // `max_y`/`min_y` build limit messages (#14, CAL-1442).
     out.insert(String("use-item-on-limits"), end.copy().running(["use-item-on-limits"]))
     // Copper chest `abandoned_camp_secret_chest` open, remaining exploration-map loan paths, and
@@ -4388,6 +4418,160 @@ fn end_configs(out: mut LinkedMap<String, Config>) {
     var cal1475_spawning = end.copy().running(["cal1475-spawning"])
     cal1475_spawning.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
     out.insert(String("cal1475-spawning"), cal1475_spawning)
+    // Round 37 bosses parity: Level.live_source_of excluding removed players from Projectile.getOwner() game events while direct in-flight ServerPlayer vibrations still resolve, and broken warning_level==4 SculkShrieker Warden summon including the breaking player in isUnobstructed (CAL-1479).
+    var cal1479_bosses = end.copy().running(["cal1479-bosses"])
+    cal1479_bosses.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1479-bosses"), cal1479_bosses)
+    // Round 37 combat and commands-advancements parity: player melee Wither Nether Star drop, non-melee mob death near Sculk Catalyst XP before equipment_drops, and interact_with flushing INTERACT_CONSUME and non-done.sounds sound/particle channels (CAL-1479).
+    var cal1479_combat_interact = end.copy().running(["cal1479-combat-interact"])
+    cal1479_combat_interact.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1479-combat-interact"), cal1479_combat_interact)
+    // Round 37 blocks-growth parity: Region.jukebox_song snapshot, BigDripleafBlock synchronous neighborChanged resetTilt & ToggleFloat, TripWireHookBlock synchronous affectNeighborsAfterRemoval, LiveUpdate.Shape Level.random & ShapeInt replay (CoralBlock/GrowingPlantBodyBlock), and open-shulker conductivity in Region LiveUpdater (CAL-1478).
+    var cal1478_growth = end.copy().running(["cal1478-growth"]).taped()
+    cal1478_growth.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1478-growth"), cal1478_growth)
+    // Round 37 redstone & vehicles parity: dynamic open/opening/closing ShulkerBoxBlock isRedstoneConductor across signals, wires, comparators, chest/ender-chest blocking, and powered-rail minecart boost, plus ShulkerBoxBlockEntity doNeighborUpdates-before-moveCollidedEntities ordering (CAL-1478).
+    var cal1478_redstone = end.copy().running(["cal1478-redstone"]).taped()
+    cal1478_redstone.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1478-redstone"), cal1478_redstone)
+    // Round 37 animals & villagers parity: mount GUI equip/unequip game event flush, beehive &
+    // animal AI live moving_piston collision_empty_at, Fox LoveCause live player check, CopperGolem
+    // turnToStatue discard-before-sound/leash packet ordering, and GolemRandomStrollInVillageGoal
+    // live wants_golem timestamp (CAL-1480).
+    var cal1480_animals_golem = end.copy().running(["cal1480-animals-golem"])
+    cal1480_animals_golem.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1480-animals-golem"), cal1480_animals_golem)
+    // Round 37 signs, maps, and lightning parity: update_sign_text entity-place/maps/cart-loot
+    // flushes, lazy map loading for CRAFTER_MENU + offhand/nested-bundle ready_menu_maps, and
+    // bolt_strikes refresh_entity_place_from + take_carts_unpacked (CAL-1480).
+    var cal1480_signs_maps_bolts = end.copy().running(["cal1480-signs-maps-bolts"])
+    cal1480_signs_maps_bolts.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    cal1480_signs_maps_bolts.saved = [
+        (String("maps/5"), session_data.disk_map()),
+        (String("maps/6"), session_data.disk_map()),
+        (String("maps/7"), session_data.disk_map()),
+        (String("maps/8"), session_data.disk_map()),
+    ]
+    out.insert(String("cal1480-signs-maps-bolts"), cal1480_signs_maps_bolts)
+    // Round 37 movement parity: live shape_top_at in MoveControl.tick & WalkNodeEvaluator.getFloorLevel, stands_on_lava & walks_on_snow in WalkNodeEvaluator.hasCollisions, and Mover.empty() in randomTeleport rejecting scaffolding (CAL-1481).
+    var cal1481_movement = end.copy().running(["cal1481-movement"])
+    cal1481_movement.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1481-movement"), cal1481_movement)
+    // Round 38 vehicles-leads #1: below-world minecart gravity/movement before MinecartTNT fuse == 0, plus pre-move rider dismount and chest spill (CAL-1482).
+    var cal1482_minecart = end.copy().running(["cal1482-minecart"])
+    cal1482_minecart.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1482-minecart"), cal1482_minecart)
+    // Round 38 movement #1-#2: live any_boats/collider_ids updates in Entities.put_new and f64(b.step) upward search bound in Entities.pushed_others (CAL-1482).
+    var cal1482_colliders = end.copy().running(["cal1482-colliders"])
+    cal1482_colliders.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1482-colliders"), cal1482_colliders)
+    // Round 38 combat & commands-advancements parity: left-clicking FallingBlockEntity no-op,
+    // Squid/GlowSquid/baby-squid non-player death near Sculk Catalyst XP pre-draw before ink RNG,
+    // Parrot taming eat sound before Best Friends Forever chat, and LightningBolt rod/copper/
+    // Mooshroom event flushes before conversion and Very Very Frightening chat (CAL-1484).
+    var cal1484_combat_bolt = end.copy().running(["cal1484-combat-bolt"])
+    cal1484_combat_bolt.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1484-combat-bolt"), cal1484_combat_bolt)
+    // Round 38 items-inventory & mining-placing parity: same-tick Crafter A -> B -> C map
+    // extension and exploration_map ID unity via live Level.map_loan, and cushion_anchored
+    // dynamic open/closing UP-facing shulker-box lid shape (CAL-1484).
+    var cal1484_maps_cushion = end.copy().running(["cal1484-maps-cushion"])
+    cal1484_maps_cushion.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1484-maps-cushion"), cal1484_maps_cushion)
+    // Round 38 growth parity: live_neighbour_changed 10 synchronous state-mutating redstone receivers (with ShelfBlock/PoweredRailBlock chains & dry coral ShapeInt), bonemeal set_live_block siblings (patch_place_ground, place_double_plant, place_block_column), and live_hook_calculate_state cascade ordering (CAL-1483).
+    var cal1483_growth = end.copy().running(["cal1483-growth"]).taped()
+    cal1483_growth.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1483-growth"), cal1483_growth)
+    // Round 38 redstone parity: RedstoneWireBlock canConnectUp passing pos instead of pos.above() in getMissingConnections (wire_connections) and getConnectingSide (wire_updated) under opening/open/closing ShulkerBoxBlock, keeping climbing signal and diagonal-down wire dynamic (CAL-1483).
+    var cal1483_wire = end.copy().running(["cal1483-wire"]).taped()
+    cal1483_wire.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1483-wire"), cal1483_wire)
+    // Round 38 animals parity: resting Bat open-shulker pos check, Frog TryFindLand /
+    // TryFindLandNearLiquid entity CollisionContext, Creaking gaze check descending on
+    // scaffolding, and Copper Golem transport_sees_side fall_distance on powder_snow (CAL-1485).
+    var cal1485_animals = end.copy().running(["cal1485-animals"])
+    cal1485_animals.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1485-animals"), cal1485_animals)
+    // Round 38 villagers/drowned parity: Mob.can_stand_on live dynamic top faces (open sideways vs
+    // upward shulker box, live full-top moving_piston, and powder_snow under leather-booted
+    // villagers and drowned) (CAL-1485).
+    var cal1485_villager_stand = end.copy().running(["cal1485-villager-stand"])
+    cal1485_villager_stand.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1485-villager-stand"), cal1485_villager_stand)
+    // Round 39 collision & live rail parity: horizontal offset in ShulkerBoxBlock.canOpen,
+    // HangingEntity.survives, and TrialSpawner.spawnMob; HangingEntity entity CollisionContext on
+    // scaffolding; and RailBlock.updateState T-junction flip in live_neighbour_changed (CAL-1486).
+    var cal1486_collision_rail = end.copy().running(["cal1486-collision-rail"]).taped()
+    cal1486_collision_rail.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1486-collision-rail"), cal1486_collision_rail)
+    // Round 39 Warden & flying navigation parity: Warden.checkSpawnObstruction entity
+    // CollisionContext on scaffolding, and FlyingPathNavigation.isStableDestination
+    // (entityCanStandOn) for Parrot, Allay, and baby HappyGhast (CAL-1486).
+    var cal1486_warden_fly = end.copy().running(["cal1486-warden-fly"]).taped()
+    cal1486_warden_fly.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1486-warden-fly"), cal1486_warden_fly)
+    // Round 39 combat parity: Splash Water Bottle hurting/killing Enderman in shoot_mob before
+    // post-hurt teleport, and synchronous hurt_teleport in hurt_mob (Shulker < 50% HP) and
+    // shoot_mob (Enderman non-living teleport_due) (CAL-1487).
+    var cal1487_enderman_shulker = end.copy().running(["cal1487-enderman-shulker"])
+    cal1487_enderman_shulker.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1487-enderman-shulker"), cal1487_enderman_shulker)
+    // Round 39 items-inventory #2-#3 parity: cross-dimension attached firework rocket explosion
+    // damage (`stuck_elsewhere` + `hurt_in`) and chorus fruit `teleport_randomly` snapshotting
+    // `teleport_colliders(-1)` after `stop_riding_now` on an adult HappyGhast (CAL-1489).
+    var cal1489_rocket_chorus = end.copy().running(["cal1489-rocket-chorus"])
+    cal1489_rocket_chorus.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1489-rocket-chorus"), cal1489_rocket_chorus)
+    // Round 39 villagers #1 & animals #2 parity: unowned arrow/trident/small_fireball/large_fireball
+    // and unowned-arrow EndCrystal villager murder gossip (`cause_uuid`) plus Nautilus /
+    // ZombieNautilus `PersistenceRequired` on leash/shear/spectator interactions (CAL-1489).
+    var cal1489_gossip_nautilus = end.copy().running(["cal1489-gossip-nautilus"])
+    cal1489_gossip_nautilus.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1489-gossip-nautilus"), cal1489_gossip_nautilus)
+    // Round 39 vehicles-leads #1-#3: `Minecart.hurt` `removed_pos` on flat/ascending rail cactus
+    // break, post-removal `Entities.cart_ticked` `cart_pushes`, and post-removal `Boat.tick_rest`
+    // `on_fire` movement + `Entities.boat_on` `boat_pushes_removed` (CAL-1488).
+    var cal1488_cart_boat_removed = end.copy().running(["cal1488-cart-boat-removed"])
+    cal1488_cart_boat_removed.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1488-cart-boat-removed"), cal1488_cart_boat_removed)
+    // Round 40 blocks-growth #1-#2 & mining-placing #1-#2 parity: FireBlock.onPlace mid-feature
+    // nextInt(10) and DiodeBlock.onPlace updateNeighborsInFront in LiveUpdater; ArmorStandItem
+    // no_hard_box 1e-7 check; and Item.getPlayerPOVHitResult main-hand scaffolding clip (CAL-1495).
+    var cal1495_growth_placing = end.copy().running(["cal1495-growth-placing"]).taped()
+    cal1495_growth_placing.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1495-growth-placing"), cal1495_growth_placing)
+    // Round 40 combat #1-#2 & villagers #1 parity: `shoot_mob` refreshing `teleport_boxes` for
+    // `Enderman`, `PLAYER_HURT_ENTITY` guards for heart-bound `Creaking`, block-carrying
+    // `SulfurCube`, and `EnderDragon` damage cooldown, and `MinecartTNT` unowned-projectile /
+    // removed-igniter witness gossip preservation (CAL-1496).
+    var cal1496_combat_villagers = end.copy().running(["cal1496-combat-villagers"]).taped()
+    cal1496_combat_villagers.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1496-combat-villagers"), cal1496_combat_villagers)
+    // Round 40 vehicles-leads #1-#2: portal-crossing ridden minecarts/boats skip departing
+    // passengers (including recursive nested passengers) in `cart_pushes_removed` /
+    // `boat_pushes_removed`, and `Minecart.move_along_track` guards `intent` with
+    // `not self.body.removed` (CAL-1497).
+    var cal1497_portal_vehicles = end.copy().running(["cal1497-portal-vehicles"])
+    cal1497_portal_vehicles.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1497-portal-vehicles"), cal1497_portal_vehicles)
+    // Round 40 movement #1-#2: dying player-steered saddled Horse 0.98 velocity decay before the
+    // 0.003 clamp (`Living.ai_start_as`), and alive-or-dying `client_steered` check in
+    // `Entities.piston_push` (Slime Block bounce) and `Entities.shove` (CAL-1497).
+    var cal1497_dying_mount = end.copy().running(["cal1497-dying-mount"])
+    cal1497_dying_mount.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1497-dying-mount"), cal1497_dying_mount)
+    // Round 40 animals #1: seated `Fox` eating Chorus Fruit in boat/minecart/sealed-boat and
+    // seated mob saved by a `teleport_randomly` totem (`mob_teleport_warded`) synchronously
+    // dismounting before `oldPos` capture, retries `1..15`, and teleport (CAL-1498).
+    var cal1498_fox_chorus = end.copy().running(["cal1498-fox-chorus"])
+    cal1498_fox_chorus.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1498-fox-chorus"), cal1498_fox_chorus)
+    // Round 40 animals #2: adult-fed baby `Horse`/`Donkey`/`Mule`/`Camel`/`Llama` synchronously
+    // running `settle_growth` (`fudgePositionAfterSizeChange`) and `Outgrown` boat dismount before
+    // `entity.*.eat` and `GameEvent.EAT` / `GameEvent.ENTITY_INTERACT` (CAL-1498).
+    var cal1498_baby_growth = end.copy().running(["cal1498-baby-growth"])
+    cal1498_baby_growth.rules.push(rule("minecraft:random_tick_speed", Tag.Int(0)))
+    out.insert(String("cal1498-baby-growth"), cal1498_baby_growth)
     // `damage` of what isn't living (CAL-611).
     out.insert(String("damage-unliving"), end.copy().running(["damage-unliving"]))
     // A spectator going into new chunks with `spectators_generate_chunks` off (CAL-614).

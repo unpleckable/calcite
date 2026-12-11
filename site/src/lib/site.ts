@@ -3,15 +3,16 @@
 export const SITE = {
 	name: 'calcite',
 	title: 'calcite · a multithreaded Minecraft server written in Calx',
-	description: 'A Minecraft: Java Edition server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
+	description: 'A Minecraft server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
 	/** Where the site lives. Canonical links, the sitemap and link previews name it from any build,
 	 *  so a preview deploy or a local one never passes for the site. */
 	url: 'https://calcitemc.com',
 	github: 'https://github.com/ellipog/calcite',
-	/** The nightly build's files, whose addresses stay the same as each night's replaces the last
-	 *  (.github/workflows/nightly.yml). */
-	nightly: 'https://github.com/ellipog/calcite/releases/download/nightly/',
-	nightlyRelease: 'https://github.com/ellipog/calcite/releases/tag/nightly',
+	/** GitHub Releases page holding dated nightlies (last 30 days) and maintenance builds. */
+	releases: 'https://github.com/ellipog/calcite/releases',
+	/** Stable latest-nightly archive proxy served by this site. */
+	nightly: 'https://calcitemc.com/download/archive/',
+	nightlyRelease: 'https://github.com/ellipog/calcite/releases',
 	blob: 'https://github.com/ellipog/calcite/blob/main/',
 	tree: 'https://github.com/ellipog/calcite/tree/main/',
 	calx: 'https://calxlang.com',
@@ -26,6 +27,7 @@ export const NAV = [
 	{ href: '/docs', label: 'Docs' },
 	{ href: '/benchmarks', label: 'Benchmarks' },
 	{ href: '/plugins', label: 'Plugins' },
+	{ href: '/profile', label: 'Profiler' },
 	{ href: '/download', label: 'Download' },
 ] as const;
 

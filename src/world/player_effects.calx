@@ -16,7 +16,7 @@ module world.player_effects
 import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 import world.attributes.{Attributes, Modifier}
-import world.effects.{ABSORBS, ABSORPTION, ActiveEffect, GLOWING, HARMS_NOW, HEALS, HEALS_NOW, HUNGER, INVISIBILITY, MAGIC_HURT, NO_HURT, PLAYERS, PLAYERS_AT_END, PLAYERS_NOW, POISONS, OOZING, WEAVING, WIND_CHARGED, WITHERS, WITHER_HURT, effect_names}
+import world.effects.{ABSORBS, ABSORPTION, ActiveEffect, FREEZES, GLOWING, HARMS_NOW, HEALS, HEALS_NOW, HUNGER, INVISIBILITY, MAGIC_HURT, NO_HURT, PLAYERS, PLAYERS_AT_END, PLAYERS_NOW, POISONS, OOZING, WEAVING, WIND_CHARGED, WITHERS, WITHER_HURT, effect_names}
 import world.entity_data.{ABSORPTION as ABSORPTION_AMOUNT, EFFECT_AMBIENCE, EFFECT_PARTICLES, EntityData, GLOWING_FLAG, HEALTH, INVISIBLE_FLAG, SHARED_FLAGS, Value}
 import world.living.{LivingFacts, read_effects}
 import world.loot.{LootEntity}
@@ -44,6 +44,8 @@ pub enum EffectEvent {
     /// `LivingEntity.refreshDirtyAttributes` after `onEffectUpdated(refresh=true)` or
     /// `onEffectsRemoved` when `waypoint_transmit_range` changed (CAL-1417).
     RefreshAttributes
+    /// `FreezingMobEffect.applyEffectTick`: freeze the player by `n` ticks.
+    Freeze(i32)
 }
 
 /// A player's effects, in the order they were added; whether they're to be shown again,
@@ -109,13 +111,16 @@ impl PlayerEffects {
     }
 
     /// `addEffect` of `e` from `source`, what criteria read of the entity it came from, where it
-    /// came from one, which a player's type always lets them have: where they have none of its
+    /// came from one, gated by `LivingEntity.canBeAffected` (CAL-1422): where they have none of its
     /// kind, put on, `onEffectAdded`, to be shown, its kind's modifiers on `attributes` at its
     /// level, told with the blend, `EFFECTS_CHANGED` from `source`, and its sound where its kind
     /// makes one; else merged into the one they have, `update`, refreshed where that changed it,
     /// `onEffectUpdated`. Then its start, `onEffectStarted`: absorption's, their absorption in
     /// `data` at least 4 a level, no more than their most. Whether it changed.
     pub fn add(mut self, lf: LivingFacts, e: ActiveEffect, source: LootEntity?, attributes: mut Attributes, data: mut EntityData) -> bool {
+        if not lf.can_be_affected(lf.player_kind, e.id) {
+            return false
+        }
         var changed = false
         if let at = self.at(e.id) {
             if self.list[at].update(e.now) {
@@ -202,6 +207,10 @@ impl PlayerEffects {
             // told; then it's kept only where none was (CAL-1071).
             if not spectator {
                 self.told.push(EffectEvent.RaidOmen)
+            }
+        } else if kind == FREEZES {
+            if not spectator {
+                self.told.push(EffectEvent.Freeze(1))
             }
         }
         return (true, NO_HURT, 0.0f32)

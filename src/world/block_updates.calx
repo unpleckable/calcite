@@ -34,11 +34,11 @@ import world.water_blocks.{frosted_neighbour_changed, frosted_placed, frosted_ti
 import world.game_events.{post, post_at_block}
 import world.event_source.{EventSource}
 import worldgen.access.{BlockAccess}
-import worldgen.facts.{DOWN, EAST, FULL, Facts, NORTH, SIGNAL_COMPARATOR, SIGNAL_REPEATER, SOUTH, UP, WATER_FLUID, WEST, clockwise, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{DOWN, EAST, FULL, Facts, LAVA_FLUID, NORTH, SIGNAL_COMPARATOR, SIGNAL_REPEATER, SOUTH, UP, WATER_FLUID, WEST, clockwise, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.portal_shape.{PortalShape, find_any_shape}
-import worldgen.shapes.{can_occupy, coral_die_tick, fire_with_age, heart_updated, leaf_distance, touches_water}
-import worldgen.signals.{best_neighbour_signal, comparator_output, control_input, has_neighbour_signal, has_signal, repeater_locked, signal}
+import worldgen.shapes.{can_occupy, coral_die_tick, fire_with_age, heart_updated, is_in_playlist_mode, leaf_distance, touches_water}
+import worldgen.signals.{best_neighbour_signal, comparator_output, control_input, has_neighbour_signal, has_signal, redstone_conductor_at, repeater_locked, signal}
 import worldgen.survive.{Env, can_survive, facing_of, scaffolding_distance, sturdy_there}
 
 /// `levelEvent`'s types for a dispenser or dropper with nothing to dispense, and a crafter with
@@ -949,6 +949,13 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource>(e: Env, 
         try frosted_neighbour_changed(f, mut level, state, x, y, z, source)
         return
     }
+    if kind == "JukeboxBlock" {
+        let mode = try is_in_playlist_mode(f, level, x, y, z)
+        if f.get_bool(state, "playlist_mode") != mode {
+            _ = level.set_block_limited(x, y, z, try f.with_bool(state, "playlist_mode", mode), 2, UPDATE_LIMIT)
+        }
+        return
+    }
     fail Thrown { exception: "Unimplemented", message: "neighborChanged of {kind}" }
 }
 
@@ -977,7 +984,7 @@ pub fn eyeblossom_trail<L: BlockLevel + RandomSource>(level: mut L, x: i32, y: i
 pub fn eyeblossom_turn<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, long: bool) -> bool ! Thrown {
     let block = f.block(state)
     let open = f.codec.blocks.name(block) == "minecraft:open_eyeblossom"
-    let should = level.eyeblossom_open()
+    let should = level.eyeblossom_open(x, y, z)
     let opens = if should == 0 { open } else { should == 1 }
     if opens == open {
         return false
@@ -1044,7 +1051,10 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
             distance = distance.min(leaf_distance(e, beside) + 1)
             d += 1
         }
-        _ = level.set_block_limited(x, y, z, try f.with_int(state, String("distance"), distance), 3, UPDATE_LIMIT)
+        let next = try f.with_int(state, String("distance"), distance)
+        if next != state {
+            _ = level.set_block_limited(x, y, z, next, 3, UPDATE_LIMIT)
+        }
         return
     }
     if kind == "LiquidBlock" {
@@ -1540,7 +1550,7 @@ fn reset_tilt<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L
     try tilt_event(f, mut level, state, x, y, z, "none")
     if tilt != "none" {
         // `Mth.randomBetween(random, 0.8, 1.2)`.
-        let pitch = level.next_float() * (1.2f32 - 0.8f32) + 0.8f32
+        let pitch = level.draw_toggle_float() * (1.2f32 - 0.8f32) + 0.8f32
         level.play_sound(x, y, z, "block.big_dripleaf.tilt_up", 1.0f32, pitch)
     }
 }
@@ -1788,7 +1798,7 @@ fn comparator_input<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, 
     if f.has_analog_output(f.block(behind)) {
         return try analog_output(f, r, behind, bx, y, bz, opposite(facing))
     }
-    if s < 15 and f.redstone_conductor(behind) {
+    if s < 15 and redstone_conductor_at(f, r, behind, bx, y, bz) {
         let (px, pz) = (bx + step_x(facing), bz + step_z(facing))
         let past = try r.state(f, px, y, pz)
         let framed = r.frame_signal(px, y, pz, facing)
@@ -1867,8 +1877,9 @@ fn incoming_wire<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> i32 
         let (nx, nz) = (x + step_x(d), z + step_z(d))
         let next = try r.state(f, nx, y, nz)
         most = most.max(wire_power_of(f, next))
-        if f.redstone_conductor(next) {
-            if not f.redstone_conductor(try r.state(f, x, y + 1, z)) {
+        if redstone_conductor_at(f, r, next, nx, y, nz) {
+            let above = try r.state(f, x, y + 1, z)
+            if not redstone_conductor_at(f, r, above, x, y + 1, z) {
                 most = most.max(wire_power_of(f, try r.state(f, nx, y + 1, nz)))
             }
         } else {
@@ -1922,7 +1933,8 @@ fn wire_neighbours_of_wires<L: BlockAccess + BlockLevel>(f: Facts, level: mut L,
     for i in 0..4 {
         let d = horizontal(i)
         let (nx, nz) = (x + step_x(d), z + step_z(d))
-        if f.redstone_conductor(try level.state(f, nx, y, nz)) {
+        let beside = try level.state(f, nx, y, nz)
+        if redstone_conductor_at(f, level, beside, nx, y, nz) {
             try corner_change(f, mut level, wire, nx, y + 1, nz)
         } else {
             try corner_change(f, mut level, wire, nx, y - 1, nz)
@@ -1949,8 +1961,12 @@ pub fn fire_state<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> u32
     return try fire_with_age(f, r, x, y, z, 0)
 }
 
-// `FireBlock.getFireTickDelay`: 30 and a draw of 10.
-fn fire_delay<L: RandomSource>(level: mut L) -> i32 {
+// `FireBlock.getFireTickDelay`: 30 and a draw of 10, consuming any pre-recorded `Placing.ShapeInt`
+// during runtime feature replay (CAL-1495).
+fn fire_delay<L: BlockAccess + RandomSource>(level: mut L) -> i32 {
+    if let v = level.draw_shape_int(10) {
+        return 30 + v
+    }
     return 30 + level.next_int_below(10)
 }
 
@@ -2134,10 +2150,14 @@ fn dead_coral(f: Facts, block: u32) -> u32 ! Thrown {
 /// the column the block below it makes, `BubbleColumnBlock.updateColumn` (D335).
 pub fn liquid_tick<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     // `shouldBubbleColumnOccupy`.
-    if not f.fluid_in(state, "minecraft:bubble_column_can_occupy") or not f.is_source(state) or f.fluid_amount(state) != 8 {
+    if not f.bubble_column_can_occupy(state) or not f.is_source(state) or f.fluid_amount(state) != 8 {
         return
     }
     let below = try level.state(f, x, y - 1, z)
+    let column = f.ids.bubble_column
+    if not f.is(state, column) and not f.is(below, column) and not f.enables_bubble_push_up(below) and not f.enables_bubble_drag_down(below) {
+        return
+    }
     let here = try level.state(f, x, y, z)
     try update_column(f, mut level, x, y, z, here, below)
 }
@@ -2190,30 +2210,40 @@ fn liquid_changed<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut
 
 // `LiquidBlock.shouldSpreadLiquid`: lava beside water turns to obsidian if it's a source and to
 // cobblestone if it isn't, and lava over soul soil beside blue ice to basalt, each with a fizz,
-// and doesn't spread; anything else spreads. Each way it could flow is looked at from the block
-// it would flow from.
+// and doesn't spread; water horizontally beside blue ice turns to brittle ice without a sound and
+// doesn't spread; anything else spreads.
 fn should_spread<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = e
-    if not f.fluid_in(state, "minecraft:lava") {
-        return true
+    let fluid = f.fluid(state)
+    if fluid == LAVA_FLUID {
+        let soul_soil = f.is(try level.state(f, x, y - 1, z), f.ids.soul_soil)
+        var i = 0
+        while i < 5 {
+            let d = opposite(flow_direction(i))
+            let there = try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d))
+            if f.fluid_in(there, "minecraft:water") {
+                let into = if f.is_source(try level.state(f, x, y, z)) { f.ids.obsidian } else { f.ids.cobblestone }
+                _ = level.set_block_limited(x, y, z, f.default_state(into), 3, 512)
+                level.level_event(LAVA_FIZZ, x, y, z, 0)
+                return false
+            }
+            if soul_soil and f.is(there, f.ids.blue_ice) {
+                _ = level.set_block_limited(x, y, z, f.default_state(f.ids.basalt), 3, 512)
+                level.level_event(LAVA_FIZZ, x, y, z, 0)
+                return false
+            }
+            i += 1
+        }
     }
-    let soul_soil = f.is(try level.state(f, x, y - 1, z), f.ids.soul_soil)
-    var i = 0
-    while i < 5 {
-        let d = opposite(flow_direction(i))
-        let there = try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d))
-        if f.fluid_in(there, "minecraft:water") {
-            let into = if f.is_source(try level.state(f, x, y, z)) { f.ids.obsidian } else { f.ids.cobblestone }
-            _ = level.set_block_limited(x, y, z, f.default_state(into), 3, 512)
-            level.level_event(LAVA_FIZZ, x, y, z, 0)
-            return false
+    if fluid == WATER_FLUID {
+        for i in 0..4 {
+            let d = opposite(horizontal(i))
+            let there = try level.state(f, x + step_x(d), y, z + step_z(d))
+            if f.is(there, f.ids.blue_ice) {
+                _ = level.set_block_limited(x, y, z, f.default_state(f.ids.brittle_ice), 3, 512)
+                return false
+            }
         }
-        if soul_soil and f.is(there, f.ids.blue_ice) {
-            _ = level.set_block_limited(x, y, z, f.default_state(f.ids.basalt), 3, 512)
-            level.level_event(LAVA_FIZZ, x, y, z, 0)
-            return false
-        }
-        i += 1
     }
     return true
 }

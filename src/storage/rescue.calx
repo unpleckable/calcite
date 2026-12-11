@@ -51,6 +51,7 @@ import java.uuid.{Uuid}
 import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_write_failed}
 import server.log.{Entry}
 import std.bytes.{hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.fs.{File, is_dir, is_file, list, make_dir_all, open, read, remove_dir_all, remove_file, rename, rename_synced, write_parts}
@@ -62,6 +63,14 @@ import storage.region.{file_name as region_file, index_of, region_of, stored_in}
 import storage.regions.{RegionStorage, unpack_root}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
+
+extern "C" fn cx_alloc_idle()
+
+// Use `cx_alloc_idle()` (`trim_all(0)`) instead of `std.memory.trim()` (`trim_all(1)`) on live
+// background threads to avoid the concurrent `with_holes` decommit race (CLX-607, CAL-1508).
+fn release_thread_mem() {
+    unsafe { cx_alloc_idle() }
+}
 
 /// The journal's format.
 pub const FORMAT: i32 = 2
@@ -132,7 +141,12 @@ pub struct Batch {
 
 /// `records` as one batch, framed and checksummed.
 pub fn frame(seq: u64, tick: u64, records: List<Record>) -> List<u8> {
+    var est: usize = 20
+    for r in records {
+        est += 15 + r.key.len() + r.payload.len()
+    }
     var body = List<u8>()
+    body.reserve(est)
     put_u64_le(mut body, seq)
     put_u64_le(mut body, tick)
     put_u32_le(mut body, u32.wrap(records.len()))
@@ -146,6 +160,7 @@ pub fn frame(seq: u64, tick: u64, records: List<Record>) -> List<u8> {
         body.extend(r.payload)
     }
     var out = List<u8>()
+    out.reserve(body.len() + 8usize)
     put_u32_le(mut out, u32.wrap(body.len()))
     put_u32_le(mut out, crc32c(body))
     out.extend(body)
@@ -729,6 +744,11 @@ struct Latest {
 /// server after a crash, is the crash report's path, for the line it logs. It runs before the
 /// world's read, with its folder locked, and never while another server may have the world open.
 pub fn recover(rescue: String, world: String, level: String, stamp: String, after_crash: String?, lines: mut List<Entry>) -> Recovery {
+    return recover_in(rescue, world, level, stamp, after_crash, Locale.En, mut lines)
+}
+
+/// Like `recover`, localizing rescue-journal log lines in `loc`.
+pub fn recover_in(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
     var files = List<(u64, String)>()
     let journals = all_journals(rescue.copy())
     for (_, n, file) in journals {
@@ -736,7 +756,7 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
     }
     if files.is_empty() {
         if let report = after_crash {
-            lines.push(Entry.warn("There's no rescue journal to recover from after the crash in {report}: the world is as it was last saved"))
+            lines.push(Entry.warn(log_rescue_none(loc, report.copy())))
         }
         return Recovery.Nothing
     }
@@ -820,7 +840,7 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
             forget(file.copy())
         }
         if let report = after_crash {
-            lines.push(Entry.warn("The rescue journal had nothing to recover after the crash in {report}: the world is as it was last saved"))
+            lines.push(Entry.warn(log_rescue_empty(loc, report.copy())))
         }
         return Recovery.Nothing
     }
@@ -835,7 +855,7 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
     }
     if let p = problem {
         let aside = set_aside(rescue, "refused-{stamp}", files)
-        lines.push(Entry.error("The rescue journal wasn't applied, and was moved to {aside}: {p}. The server starts from the world as it was last saved"))
+        lines.push(Entry.error(log_rescue_refused(loc, aside, p.copy())))
         return Recovery.Refused(p)
     }
     let applied = join(rescue.copy(), "applied-{stamp}")
@@ -1020,7 +1040,7 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
             }
         }
         let aside = set_aside(rescue, "refused-{stamp}", files)
-        lines.push(Entry.error("The rescue journal couldn't be applied, so the world's files were put back as they were and it was moved to {aside}: {f}. The server starts from the world as it was last saved"))
+        lines.push(Entry.error(log_rescue_apply_failed(loc, aside, f.copy())))
         return Recovery.Refused(f)
     }
     if written.is_empty() and regions_written.is_empty() {
@@ -1029,37 +1049,13 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
             forget(file.copy())
         }
         if let report = after_crash {
-            lines.push(Entry.info("The rescue journal matched the world after the crash in {report}: nothing was lost"))
+            lines.push(Entry.info(log_rescue_matched(loc, report.copy())))
         }
         return Recovery.Matched
     }
     let kept = set_aside(rescue.copy(), "applied-{stamp}", files)
     prune_applied(rescue)
-    var what = List<String>()
-    if done.players > 0 {
-        what.push(if done.players == 1 { String("1 player") } else { "{done.players} players" })
-    }
-    if done.levels > 0 {
-        what.push(String("level.dat"))
-    }
-    if done.saved > 0 {
-        what.push(if done.saved == 1 { String("1 saved data file") } else { "{done.saved} saved data files" })
-    }
-    if done.progress > 0 {
-        what.push(if done.progress == 1 { String("1 advancements or stats file") } else { "{done.progress} advancements and stats files" })
-    }
-    if done.chunks > 0 {
-        what.push(if done.chunks == 1 { String("1 chunk") } else { "{done.chunks} chunks" })
-    }
-    if done.entities > 0 {
-        what.push(if done.entities == 1 { String("1 entity chunk") } else { "{done.entities} entity chunks" })
-    }
-    let why = match after_crash {
-        some(report) => "after the crash in {report}",
-        none => String("from an unclean stop"),
-    }
-    let cut = if torn > 0 { String(", leaving out a last batch the crash cut off") } else { String() }
-    lines.push(Entry.warn("Recovered {why} with the rescue journal: {join_words(what)}, as of tick {tick}{cut}. What they replaced is in {kept}/replaced"))
+    lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, tick, torn > 0, kept)))
     return Recovery.Done(done)
 }
 
@@ -1081,17 +1077,6 @@ fn keep_copy(replaced: String, key: String, bytes: List<u8>) -> String? {
         return some("{to} can't be written: {e}")
     }
     return none
-}
-
-fn join_words(words: List<String>) -> String {
-    var out = String()
-    for i in 0..words.len() {
-        if i > 0 {
-            out.push_str(if i + 1 == words.len() { " and " } else { ", " })
-        }
-        out.push_str(words[i])
-    }
-    return out
 }
 
 // The journal files moved into the folder `name` in `rescue`, made if it's not there, and its
@@ -1143,6 +1128,8 @@ pub struct JournalSetup {
     pub started_ms: i64
     /// Its files' names' start: the saver's, or an entity thread's log's.
     pub prefix: String
+    /// Active server locale for rescue-journal error logs.
+    pub locale: Locale = Locale.En
 }
 
 // What a new journal file keeps of the one before: nothing; the chunks' records newer than a
@@ -1153,22 +1140,34 @@ enum Keep {
     All
 }
 
+// Metadata kept in memory per journal key instead of duplicating full compressed payloads in RAM:
+// tick, payload CRC32C, and payload byte length (16 bytes vs ~20 KB per chunk).
+struct LatestMeta {
+    tick: u64
+    sum: u32
+    len: usize
+}
+
 /// The journal the saver, or an entity thread, writes, as the module's top says.
 pub struct Journal {
     setup: JournalSetup
     world: String
     file: File?
+    current_path: String? = none
     size: u64
     seq: u64
-    // Each key's last record in this journal file, for compaction and to keep the chunks' through
-    // a full save, and its checksum, so a key whose bytes haven't changed isn't written again.
-    latest: Map<String, Latest>
-    sums: Map<String, u32>
+    // Per-key metadata (tick, CRC32C, byte length) for deduplication, pruning, and disk-backed
+    // compaction without pinning hundreds of MB of payloads in RAM.
+    meta: Map<String, LatestMeta>
     order: List<String>
     /// What it's written: bytes, syncs and batches.
     pub bytes: u64 = 0
     pub syncs: u64 = 0
     pub batches: u64 = 0
+    // Next file-size threshold that triggers compaction, raised past `self.size` when the live
+    // un-pruned set itself exceeds `max_bytes` so `add()` doesn't rewrite the entire journal on
+    // every batch.
+    compact_at: u64 = 0
 }
 
 impl Journal {
@@ -1177,7 +1176,8 @@ impl Journal {
     /// there. A server's first journal leaves those before it, a hot restart's old server's, as
     /// that server may yet run on (CAL-909); its first full save removes them.
     pub fn open(setup: own JournalSetup, world: own String, lines: mut List<Entry>) -> Journal {
-        var j = Journal { setup: setup, world: world, file: none, size: 0, seq: 0, latest: Map<String, Latest>(), sums: Map<String, u32>(), order: [] }
+        let max_b = setup.max_bytes
+        var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b }
         j.start_file(Keep.Nothing, false, mut lines)
         return j
     }
@@ -1188,8 +1188,9 @@ impl Journal {
         if let f = self.file.take() {
             close_quietly(f)
         }
+        let prev_path = self.current_path.take()
         if let err(e) = make_dir_all(self.setup.folder.copy()) {
-            lines.push(Entry.error("Couldn't make the rescue journal's folder {self.setup.folder}: {e}"))
+            lines.push(Entry.error(log_rescue_mkdir_failed(self.setup.locale, self.setup.folder.copy(), "{e}")))
             return
         }
         let old = journal_files(self.setup.folder.copy(), self.setup.prefix.copy())
@@ -1202,29 +1203,56 @@ impl Journal {
         let level_hash = if self.world.is_empty() { String() } else { file_hash(join(self.world.copy(), String("level.dat"))) }
         let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
         var bytes = file_start(header)
-        // What's kept, and the rest forgotten.
-        var records = List<Record>()
+        var want = Map<String, LatestMeta>()
         var order = List<String>()
         var most: u64 = 0
         for key in self.order {
-            let l = self.latest[key].copy()
+            if not self.meta.contains(key) {
+                continue
+            }
+            let m = self.meta[key]
             let kept = match keep {
                 Keep.Nothing => false,
-                Keep.Spatial(above) => spatial(key) and l.tick > above,
+                Keep.Spatial(above) => spatial(key) and m.tick > above,
                 Keep.All => true,
             }
             if kept {
-                if l.tick > most {
-                    most = l.tick
+                if m.tick > most {
+                    most = m.tick
                 }
-                records.push(Record { kind: KIND_FILE, tick: l.tick, key: key.copy(), payload: l.payload.copy() })
+                want.insert(key.copy(), m)
                 order.push(key.copy())
             } else {
-                _ = self.latest.remove(key)
-                _ = self.sums.remove(key)
+                _ = self.meta.remove(key)
             }
         }
-        self.order = order
+        var payloads = Map<String, (u64, List<u8>)>()
+        if not want.is_empty() {
+            if let p = prev_path {
+                if let ok(raw) = read(p) {
+                    let parsed = read_journal(raw)
+                    for b in parsed.batches {
+                        for r in b.records {
+                            if want.contains(r.key) {
+                                payloads.insert(r.key.copy(), (r.tick, r.payload.copy()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var records = List<Record>()
+        var kept_order = List<String>()
+        for key in order {
+            if let found = payloads.remove(key) {
+                let (t, payload) = found
+                records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: payload })
+                kept_order.push(key.copy())
+            } else {
+                _ = self.meta.remove(key)
+            }
+        }
+        self.order = kept_order
         self.seq = 0
         if not records.is_empty() {
             self.seq += 1
@@ -1242,25 +1270,30 @@ impl Journal {
         }
         if not made {
             forget(temp)
-            lines.push(Entry.error("Couldn't start the rescue journal {name}"))
+            lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, name)))
             return
         }
         self.bytes += u64(bytes.len())
         self.syncs += 2
         match open(name.copy()) {
-            ok(f) => self.file = some(f),
+            ok(f) => {
+                self.file = some(f)
+                self.current_path = some(name.copy())
+            },
             err(e) => {
-                lines.push(Entry.error("Couldn't open the rescue journal {name}: {e}"))
+                lines.push(Entry.error(log_rescue_open_failed(self.setup.locale, name.copy(), "{e}")))
                 forget(name)
                 return
             },
         }
         self.size = u64(bytes.len())
+        self.compact_at = if self.size >= self.setup.max_bytes { self.size + self.setup.max_bytes } else { self.setup.max_bytes }
         for (k, file) in old {
             if older and k < n {
                 forget(file.copy())
             }
         }
+        release_thread_mem()
     }
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
@@ -1274,14 +1307,16 @@ impl Journal {
         var records = List<Record>()
         for (key, t, bytes) in entries {
             let sum = crc32c(bytes.copy())
-            if self.sums.contains(key) and self.sums[key] == sum and self.latest[key].payload == bytes {
-                continue
-            }
-            if not self.latest.contains(key) {
+            let len = bytes.len()
+            if self.meta.contains(key) {
+                let prev = self.meta[key]
+                if prev.sum == sum and prev.len == len {
+                    continue
+                }
+            } else {
                 self.order.push(key.copy())
             }
-            self.sums.insert(key.copy(), sum)
-            self.latest.insert(key.copy(), Latest { tick: t, payload: bytes.copy() })
+            self.meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len })
             records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
@@ -1299,7 +1334,7 @@ impl Journal {
             self.file = some(held)
         }
         if failed {
-            lines.push(Entry.error("Couldn't write the rescue journal in {self.setup.folder}, so it was removed and starts again"))
+            lines.push(Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy())))
             self.drop_all()
             return
         }
@@ -1307,7 +1342,7 @@ impl Journal {
         self.bytes += u64(framed.len())
         self.syncs += 1
         self.batches += 1
-        if self.size > self.setup.max_bytes {
+        if self.size > self.compact_at {
             self.start_file(Keep.All, true, mut lines)
         }
     }
@@ -1323,7 +1358,7 @@ impl Journal {
     pub fn prune(mut self, tick: u64, lines: mut List<Entry>) {
         var any = false
         for key in self.order {
-            if self.latest[key].tick <= tick {
+            if self.meta.contains(key) and self.meta[key].tick <= tick {
                 any = true
                 break
             }
@@ -1343,14 +1378,15 @@ impl Journal {
         if let f = self.file.take() {
             close_quietly(f)
         }
+        self.current_path = none
         for (_, file) in journal_files(self.setup.folder.copy(), self.setup.prefix.copy()) {
             forget(file.copy())
         }
-        self.latest = Map<String, Latest>()
-        self.sums = Map<String, u32>()
+        self.meta = Map<String, LatestMeta>()
         self.order = []
         self.size = 0
         self.seq = 0
+        release_thread_mem()
     }
 }
 

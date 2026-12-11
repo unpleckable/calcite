@@ -36,10 +36,11 @@ pub const STOP_DESTROY_BLOCK: i32 = 3
 pub const DROP_ALL_ITEMS: i32 = 4
 pub const DROP_ITEM: i32 = 5
 pub const RELEASE_USE_ITEM: i32 = 6
-pub const SWAP_ITEM_WITH_OFFHAND: i32 = 7
-pub const STAB: i32 = 8
+pub const CANCEL_USE_ITEM: i32 = 7
+pub const SWAP_ITEM_WITH_OFFHAND: i32 = 8
+pub const STAB: i32 = 9
 /// How many actions there are.
-pub const ACTIONS: i32 = 9
+pub const ACTIONS: i32 = 10
 
 /// The level events a block being dug shows, `PARTICLES_DESTROY_PROGRESS` most ticks and
 /// `PARTICLES_AND_SOUND_DESTROY_PROGRESS` every fourth, and one broken,
@@ -1028,7 +1029,8 @@ pub fn player_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level:
         }
         let below = try level.state(f, x, y - 1, z)
         if f.in_set(below, f.tag(String("minecraft:ice_melts_when_destroyed_above"))) or f.is_liquid(below) {
-            _ = level.set_block_limited(x, y, z, f.ids.water_state, 3, UPDATE_LIMIT)
+            let into = if f.is_a(block, "BrittleIceBlock") { f.ids.air_state } else { f.ids.water_state }
+            _ = level.set_block_limited(x, y, z, into, 3, UPDATE_LIMIT)
         }
     } else if f.is_a(block, "BeehiveBlock") {
         let be = block_entity else return
@@ -1075,9 +1077,7 @@ fn will_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L
     let Env { facts: f, .. } = e
     let player = breaker.id
     let block = f.block(state)
-    if f.is_a(block, "BaseFireBlock") {
-        level.level_event(FIRE_EXTINGUISH, x, y, z, 0)
-    } else if f.is_a(block, "AbstractBedBlock") {
+    if f.is_a(block, "AbstractBedBlock") {
         if instabuild and (f.get_name(state, "part") ?? String()) == "foot" {
             let facing = try facing_of(f, state)
             let (hx, hz) = (x + step_x(facing), z + step_z(facing))
@@ -1126,11 +1126,9 @@ fn will_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L
         // isn't spectating and the heart's natural, `tryAwardExperience`; its level's.
         level.heart_broken(x, y, z, player, not instabuild and not breaker.spectator and f.get_bool(state, "natural"))
     }
-    // `spawnDestroyByEntityParticles`, which `BaseFireBlock` makes nothing, so fire sends only its
-    // 1009 (CAL-1209).
-    if not f.is_a(block, "BaseFireBlock") {
-        level.level_event_from(player, DESTROY_BLOCK, x, y, z, i32.wrap(state))
-    }
+    // `spawnDestroyByEntityParticles`: in 26.4 `BaseFireBlock` also emits `DESTROY_BLOCK` (`2001`),
+    // playing `BlockSoundSets.FIRE.breakSound()` with `.noTerrainParticles()` (CAL-1520).
+    level.level_event_from(player, DESTROY_BLOCK, x, y, z, i32.wrap(state))
     return state
 }
 
@@ -1145,7 +1143,7 @@ fn keep_bottom<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, 
     if f.block(bottom) != f.block(state) or (f.get_name(bottom, "half") ?? String()) != "lower" {
         return
     }
-    let left = if f.fluid(bottom) == WATER_FLUID { f.default_state(f.ids.water) } else { f.ids.air_state }
+    let left = if f.is_source_of(bottom, WATER_FLUID) { f.default_state(f.ids.water) } else { f.ids.air_state }
     _ = level.set_block_limited(x, y - 1, z, left, 35, UPDATE_LIMIT)
     level.level_event_from(player, DESTROY_BLOCK, x, y - 1, z, i32.wrap(bottom))
 }

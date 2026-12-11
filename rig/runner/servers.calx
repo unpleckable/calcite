@@ -35,14 +35,14 @@ pub const LEVEL_RANDOM_SEED: i64 = 1103
 /// RESEED + 1, and the tapes are lined up from there.
 pub const RESEED: i64 = 100
 /// The data version both servers save with.
-pub const DATA_VERSION: i32 = 5023
+pub const DATA_VERSION: i32 = 5136
 
 /// What both servers of a session are given; everything else is the default. The flat world has
 /// no structures, so vanilla places no village; peaceful spawns no monsters, which vanilla places
 /// at random. Each pauses once it's been empty PAUSE seconds (D315).
 pub fn base_props() -> List<(String, String)> {
     var out: List<(String, String)> = []
-    for (k, v) in [("online-mode", "false"), ("server-ip", "127.0.0.1"), ("level-type", "minecraft\\:flat"),
+    for (k, v) in [("online-mode", "false"), ("white-list", "true"), ("server-ip", "127.0.0.1"), ("level-type", "minecraft\\:flat"),
         ("generate-structures", "false"), ("level-seed", "calcite"), ("difficulty", "peaceful"), ("view-distance", "4"),
         ("simulation-distance", "4"), ("pause-when-empty-seconds", "2")] {
         out.push((String(k), String(v)))

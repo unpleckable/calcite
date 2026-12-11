@@ -123,6 +123,10 @@ pub struct Boat {
     /// `Entity.setRemoved` so dismount and `ClientboundRemoveEntities` order before `ENTITY_DIE`,
     /// vehicle drop, and lava burn sound (CAL-1463).
     pub removed_at: (usize, usize)? = none
+    /// Position and yaw at the moment `self.body.removed` became true during its own tick, so
+    /// riders dismount and emit `ENTITY_DISMOUNT` at the removal-time coordinates even when
+    /// post-removal `float_boat`/`move_boat` subsequently moves the boat (CAL-1488).
+    pub removed_pos: (f64, f64, f64, f32, bool)? = none
     /// How far round each paddle is, left then right, `paddlePositions`.
     paddle_left: f32 = 0.0f32
     paddle_right: f32 = 0.0f32
@@ -250,11 +254,12 @@ impl Boat {
     /// `steerer` the UUID of the player steering it, its first rider, `getControllingPassenger`,
     /// whom a sculk shrieker it's on shrieks for, `tryGetPlayer` (CAL-619).
     pub fn tick_rest<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, blocks: B, drops: bool, steerer: (i64, i64)?, sounds: mut List<EntitySound>) {
-        let steered = steerer != none
         self.leash_tick(f, m, t, blocks, drops, mut sounds)
-        if self.body.removed {
-            return
-        }
+        // If removed during `base_tick` (e.g. `on_fire`, below-world, or portal travel),
+        // `Entity.setRemoved` already ejected all passengers, so `getControllingPassenger()` is
+        // null and `isLocalInstanceAuthoritative()` is true (`AbstractBoat.tick`, CAL-1488).
+        let active_steerer: (i64, i64)? = if self.body.removed { none } else { steerer }
+        let steered = active_steerer != none
         if steered {
             // Its player's client moves it, so the server's keeps it still,
             // `isLocalInstanceAuthoritative`.
@@ -268,18 +273,22 @@ impl Boat {
             self.float_boat(f, m, blocks)
             let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
             self.move_boat(f, m, t, blocks, vx, vy, vz)
-            for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
-                self.act(a.copy(), heard)
+            if not self.body.removed {
+                for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
+                    self.act(a.copy(), heard)
+                }
             }
         }
         for _ in 0..2 {
             let moves = self.body.final_moves()
-            self.blocks_act(f, t, types, blocks, moves, drops, steerer, mut sounds)
+            self.blocks_act(f, t, types, blocks, moves, drops, active_steerer, mut sounds)
         }
         // Riders a column drags down lets go are gone before the paddles turn, so none's worked
         // then, `getPaddleState`'s `getControllingPassenger` (CAL-1191); likewise a boat broken in
-        // `blocks_act` has already dismounted its riders in `Entity.setRemoved` (CAL-1469).
-        let ejected = self.tick_bubble_column(steered, sounds.len())
+        // `base_tick` or `blocks_act` has already dismounted its riders in `Entity.setRemoved`
+        // (CAL-1469, CAL-1488).
+        let bubble_steered = steered and not self.body.removed
+        let ejected = self.tick_bubble_column(bubble_steered, sounds.len())
         let working = steered and not ejected and not self.body.removed
         let left = self.paddle_left
         self.paddle_left = self.paddle(f, m, blocks, 0, left, working, mut sounds)
@@ -325,23 +334,17 @@ impl Boat {
     /// `setOnGroundWithMovement`, then its own fall, `doCheckFallDamage` and `checkFallDamage`.
     pub fn client_landed<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, dx: f64, dy: f64, dz: f64, ground: bool) {
         self.body.set_on_ground(f, m, blocks, ground, dx, dz)
-        self.fall_after(f, blocks, dy)
+        self.fall_after(dy)
     }
 
     // `checkFallDamage` after a move down by `dy`: its motion down as it last moved, `lastYd`;
-    // riding nothing, its fall forgotten on the ground, else growing where there's no water
-    // under it.
-    fn fall_after<B: CollisionBlocks>(mut self, f: Facts, blocks: B, dy: f64) {
+    // riding nothing, its fall forgotten on the ground, else accumulated with `fall_distance_multiplier`.
+    fn fall_after(mut self, dy: f64) {
         self.last_yd = self.body.vy
         if self.body.vehicle == none {
+            self.body.accumulate_fall(dy)
             if self.body.on_ground {
                 self.body.reset_fall()
-            } else {
-                let (bx, by, bz) = self.body.block()
-                let below = blocks.collision_state(bx, by - 1, bz) ?? 0
-                if not f.is_water(below) and dy < 0.0 {
-                    self.body.fall = self.body.fall - f64(f32.nearest(dy))
-                }
             }
         }
     }
@@ -428,6 +431,7 @@ impl Boat {
             self.spill(sounds.len())
             self.unleash(true, sounds.len())
             self.removed_at = some((self.acted.len(), sounds.len()))
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, false))
         }
         let shown = self.body.fire_shown()
         self.data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, shown)
@@ -885,7 +889,7 @@ impl Boat {
         let went = self.body.collide_move(f, m, t, blocks, sx, sy, sz) else return
         // Its fall is its own side's, `isLocalInstanceAuthoritative` (CAL-492).
         if self.body.owned {
-            self.fall_after(f, blocks, went.my)
+            self.fall_after(went.pos_dy)
         }
         if self.body.removed {
             return
@@ -946,12 +950,12 @@ impl Boat {
                     Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
                     Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
                     Touched.Portal((px, py, pz)) => {
-                        if self.body.vehicle == none {
+                        if not self.body.removed and self.body.vehicle == none {
                             self.body.inside_portal(px, py, pz, VEHICLE_PORTAL_DELAY, false)
                         }
                     },
                     Touched.EndPortal((px, py, pz)) => {
-                        if self.body.vehicle == none {
+                        if not self.body.removed and self.body.vehicle == none {
                             self.body.inside_portal(px, py, pz, VEHICLE_PORTAL_DELAY, true)
                         }
                     },
@@ -1029,7 +1033,7 @@ impl Boat {
                     } else if kind == EXTINGUISH {
                         self.body.put_out()
                     } else if kind == FREEZE {
-                        let freezes = t.can_freeze(self.type_name())
+                        let freezes = t.can_freeze(self.type_name()) and not self.body.burning(false)
                         _ = self.body.freeze(freezes)
                         self.data.set(TICKS_FROZEN, Value.Number(self.body.frozen()))
                     }
@@ -1137,17 +1141,23 @@ impl Boat {
         let at = (self.body.x, self.body.y, self.body.z)
         self.act(Acted.GameEventBy((String("minecraft:entity_damage"), at, none, by)), heard)
         if creative {
-            // Discarded, `discard`, which spills what it holds all the same, as
-            // `AbstractChestBoat.remove` drops it for any removal that destroys (CAL-530).
+            // `ContainerEntity.chestVehicleRemoved` (26.4, CAL-1522): drops contents only when
+            // `ENTITY_DROPS` is enabled; `chestVehicleDestroyed` no longer runs a second `dropContents`.
             self.body.removed = true
-            self.spill(heard)
+            if drops {
+                self.spill(heard)
+            }
             self.unleash(true, heard)
             self.removed_at = some((self.acted.len(), heard))
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, false))
         } else if damage > 40.0f32 {
             self.body.removed = true
-            self.spill(heard)
+            if drops {
+                self.spill(heard)
+            }
             self.unleash(true, heard)
             self.removed_at = some((self.acted.len(), heard))
+            self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, false))
             let itself = EventSource { id: self.body.id, uuid: some(self.body.uuid) }
             self.act(Acted.GameEventBy((String("minecraft:entity_die"), at, none, itself)), heard)
             if drops {
@@ -1161,24 +1171,9 @@ impl Boat {
                 }
                 let dropped = Acted.Dropped(((self.body.x, self.body.y, self.body.z), Tag.Compound(stack)))
                 self.act(dropped, heard)
-                self.spill_again(heard)
             }
         }
         return true
-    }
-
-    // `chestVehicleDestroyed`, where entity drops are on: its slots spilled again after its item,
-    // `Containers.dropContents`, empty now, each drawing only where it would go (CAL-386).
-    fn spill_again(mut self, heard: usize) {
-        if not self.has_chest() {
-            return
-        }
-        var empty = List<Tag?>()
-        for _ in 0..self.items.len() {
-            empty.push(none)
-        }
-        let again = Acted.ChestSpilled(((self.body.x, self.body.y, self.body.z), empty, none, 0))
-        self.act(again, heard)
     }
 
     // A chest boat killed, `AbstractChestBoat.remove`: what it holds for its level to spill,
@@ -1319,6 +1314,7 @@ impl Boat {
         // `readLeashData`: a leash it had and the tag hasn't let go, `removeLeash`, as one
         // `LeashData.CODEC` doesn't read (CAL-487); one the tag has found as it ticks.
         let read = leash_data(tag)
+        self.knot_asked = false
         if read == none {
             let knot = self.knot_holder()
             if self.untie() {

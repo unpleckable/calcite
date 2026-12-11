@@ -6,7 +6,7 @@ module protocol.common
 import chat.component.{Component}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
-import protocol.codegen.{packet, wire, wire_enum}
+import protocol.codegen.{packet, packet_id, wire, wire_enum}
 import protocol.state.{Bound}
 import protocol.wire.{Reader, Writer, DecodeError, Wire}
 import resources.identifier.{Identifier}
@@ -112,14 +112,41 @@ pub struct ServerboundClientInformation {
     pub information: ClientInformation
 }
 
-/// A message on a plugin channel, vanilla's `ServerboundCustomPayloadPacket`. Vanilla reads
-/// `minecraft:brand` as a string and drops the rest, at most 32767 bytes of them.
-@packet(Bound.Serverbound, "custom_payload")
+/// A message on a plugin channel, vanilla's `ServerboundCustomPayloadPacket`. Vanilla decodes
+/// `minecraft:brand` as `BrandPayload` (a VarInt-prefixed UTF-8 string, max 32767 UTF-16 units)
+/// and `minecraft:mod_list` as `ModListPayload`, and discards up to 32767 bytes for other
+/// channels (CAL-1424).
+@packet_id(Bound.Serverbound, "custom_payload")
 pub struct ServerboundCustomPayload {
     pub channel: Identifier
-    @rest
-    @max(32767)
     pub payload: List<u8>
+}
+
+impl Wire for ServerboundCustomPayload {
+    fn read(r: mut Reader) -> ServerboundCustomPayload ! DecodeError {
+        let channel = try Identifier.read(mut r)
+        if channel.namespace == "minecraft" and channel.path == "brand" {
+            let brand = try r.string(32767)
+            var out = Writer.new()
+            out.string(brand, 32767)
+            return ServerboundCustomPayload { channel: channel, payload: out.into_bytes() }
+        }
+        if channel.namespace == "minecraft" and channel.path == "mod_list" {
+            let start = r.position()
+            _ = try ModListPayload.read(mut r)
+            let end = r.position()
+            r.rewind(start)
+            let raw = try r.bytes(end - start)
+            return ServerboundCustomPayload { channel: channel, payload: raw }
+        }
+        let payload = try r.rest_at_most(32767)
+        return ServerboundCustomPayload { channel: channel, payload: payload }
+    }
+
+    fn write(self, w: mut Writer) {
+        self.channel.write(mut w)
+        w.raw(self.payload)
+    }
 }
 
 /// The answer to a keep-alive, vanilla's `ServerboundKeepAlivePacket`.
@@ -264,12 +291,44 @@ pub struct ClientboundStoreCookie {
     pub payload: List<u8>
 }
 
+/// A key-value property attached to `ClientboundTransfer`, serialized as a `Map<String, String>`
+/// entry (`STRING_UTF8`, `STRING_UTF8`).
+@wire
+pub struct TransferProperty {
+    pub key: String
+    pub value: String
+}
+
 /// Sends the client to another server, vanilla's `ClientboundTransferPacket`.
 @packet(Bound.Clientbound, "transfer")
 pub struct ClientboundTransfer {
     pub host: String
     @varint
     pub port: i32
+    pub properties: List<TransferProperty> = List<TransferProperty>()
+}
+
+/// A property entry inside `minecraft:mod_list`, vanilla's `ModListPayload` / `PropertyMap`.
+@wire
+pub struct ModProperty {
+    pub key: Identifier
+    @max(128)
+    pub value: String
+}
+
+/// One mod entry inside `minecraft:mod_list`.
+@wire
+pub struct ModEntry {
+    pub id: Identifier
+    @max(32)
+    pub properties: List<ModProperty>
+}
+
+/// Decodes a `minecraft:mod_list` custom payload, vanilla's `ModListPayload`.
+@wire
+pub struct ModListPayload {
+    @max(8192)
+    pub entries: List<ModEntry>
 }
 
 /// A dialog as `Dialog.STREAM_CODEC` writes it, `ByteBufCodecs.holder` (CAL-165): its ID in the
@@ -301,7 +360,6 @@ impl Wire for DialogHolder {
 pub struct ClientboundShowDialog {
     pub dialog: DialogHolder
 }
-
 
 /// A tag's entries by their IDs, in `update_tags`.
 @wire

@@ -26,22 +26,24 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `bun run data` | Regenerates `src/lib/data.ts` only |
 | `bun run tiles` | Redraws the Bayer tiles in `src/styles/tiles.css` and the icons in `src/app/` |
 | `bun run banner` | Redraws the repo README's banner, `assets/logo/calcite-banner.png` |
+| `bun run chart` | Renders Calcite-styled PNG charts (12 panel types, multi-panel/custom grids, CSV & CLI modes) for PRs and benchmarks |
+| `bun run post` | Renders a 1600 × 900 social post PNG and 30 fps MP4 from a JSON spec in `scripts/posts/` into `build/posts/` |
 
 ## Where each page comes from
 
 | Page | Source |
 |---|---|
-| `/` | `src/app/(site)/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, which phases have passed from `docs/PLAN.md` and the top-level `README.md`, the count of differences from `rig/differences/`, the count of the protocol bot's scenarios from `known_scenario()` in `src/rig/session.calx`, the count of cases for each step of world generation from `cases/<probe>/*.json` and the homes sample |
+| `/` | `src/app/(site)/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, which phases have passed from `docs/PLAN.md` and the top-level `README.md`, the count of differences from `rig/differences/`, the protocol bot's scenarios, each by name, from `known_scenario()` in `src/rig/session.calx`, the count of cases for each step of world generation from `cases/<probe>/*.json` and the homes sample |
 | `/benchmarks` | `src/lib/data.ts` |
 | `/docs` and `/docs/*` | `docs/guide/*.md`, `docs/pregen.md`, `docs/hosting.md` and `plugins/api/HOST_API.md`, in the order `docs/guide/README.md` lists them |
 | `/plugins` | Sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
-| `/download` | The nightly release's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most once an hour; the buttons link the archives' fixed addresses. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
+| `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most every 5 minutes; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
 
 ### Benchmark numbers
 
-`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` and from two places in `bench/README.md`: the light table, and the line that starts "At 868e0a0 these were". If either moves or changes shape the script stops with an error saying which, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
+`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json` and `others-worldgen-linux.json`, plus the Windows client and bot runs) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
 
-A newly recorded run (`py -I bench/<name>.py --record`) shows on the site with the next build.
+A newly recorded run (`calx bench/worldgen.calx --record`, `calx bench/run.calx --record`, etc.) shows on the site with the next build.
 
 ### The guide
 
@@ -73,7 +75,7 @@ The download buttons sit beside the settings, sticky on a wide screen, and again
 
 Beside the settings, the server is drawn as the game's server list shows it, with the MOTD's colours and formats, and each file is shown as it'll be written. A name typed under Players is looked up as typing stops, through `/api/player/[name]` (`src/app/api/player/[name]/route.ts`), since Mojang's API sends no CORS headers. That route asks Mojang for the account's UUID and its skin, for the face, which the page cuts out of the skin with CSS so it needn't read the image across origins. Answers are kept a day, and a name with no account ten minutes. Players that come from a link are looked up for their faces, and a UUID from the link stays even if the name has since passed to another account.
 
-The download is the real nightly with the files added, put together in the browser by `src/lib/setup/archive.ts`. GitHub's release downloads send no CORS headers either, so `/download/archive/[file]` (`src/app/(site)/download/archive/[file]/route.ts`) passes the two archives through, and nothing the setup sets is sent to it. The zip's entries are copied as they're compressed, renamed from `calcite/` to the server's folder, and the files are stored after them with a new central directory. The tar.gz is unzipped with the browser's `DecompressionStream`, its headers renamed and their checksums made again, the files appended as ustar entries and the whole zipped again with `CompressionStream`. The executable's mode stays as it was. "Just the files" zips the files alone, for a server that's already set up.
+The download is the real release archive with the files added, put together in the browser by `src/lib/setup/archive.ts`. GitHub's release downloads send no CORS headers either, so `/download/archive/[...path]` (`src/app/download/archive/[...path]/route.ts`) passes the archives through (resolving `/download/archive/<file>` to the latest dated nightly), and nothing the setup sets is sent to it. The zip's entries are copied as they're compressed, renamed from `calcite/` to the server's folder, and the files are stored after them with a new central directory. The tar.gz is unzipped with the browser's `DecompressionStream`, its headers renamed and their checksums made again, the files appended as ustar entries and the whole zipped again with `CompressionStream`. The executable's mode stays as it was. "Just the files" zips the files alone, for a server that's already set up.
 
 "Copy a link to this setup" puts what differs from vanilla's defaults in the address's fragment, which a browser never sends to a server, as base64url JSON; the icon stays out, being too big for an address. Opening such a link fills the setup in and scrolls to it, each value checked against its type and range as it's read.
 
@@ -99,13 +101,27 @@ The world and its drawing are `src/lib/brand/slab.ts`, which has no DOM. The wor
 
 The footer's ground (`src/components/site/ground.tsx`) is a cut through another world from the same file, seen square on, from the treetops to bedrock, as wide as the window. It draws the first four blocks back, fainter in the open the further back they are, and the far walls of any cave or tunnel behind them, dark. Holding the pointer on a block mines it: ten stages of the same cracks as the hero's chip (`cracks()` in `slab.ts`), for about as long as a hand takes on that block, from 0.3 s for leaves to 2.6 s for deepslate. Then the block is gone and what's behind it shows, and if the pointer is still held the next one starts after a quarter of a second, as in the game. Bedrock and water can't be mined. The block under the pointer has a crisp outline, ink round it and paper just inside, so it shows on any block. The count of blocks mined replaces the hint in the corner. The world is made once the footer is within half a screen of the view, and the cut is drawn again only when something changes.
 
-By "Performance" a band across the window is one tick (`src/components/site/tick-band.tsx`): its 50 ms are the window's width, and what 100 players took of it is marked to scale at its left end, solid to the mean, half-tone to the 99th percentile and a line at the longest, from `DATA.bots.windows`. It's plain CSS.
+### Performance: the squares and the tick band
+
+Under "Performance" four squares run across the window (`src/components/site/pregen-race.tsx`): Calcite, C2ME, Paper and vanilla generating the worldgen benchmark's area, 128 chunks a side, the same world from above in each, a dot a chunk. Each fills at the rate that server recorded, from `DATA.worldgen` or, with the data packs switch on, `DATA.packs`, in real time, so at 32 threads Calcite's is whole in about 4 seconds while vanilla's takes over a minute. The chunks come a region file's 32 × 32 at a time, the middle regions first, as pregen and Chunky go, and within a region in no order, as generator threads finish them. A chunk not yet made shows a sparse grid of dots. Under each square are the server's name, its chunks a second and how far it has come, then how long the whole area took.
+
+The picture is the brand's world from above (`src/lib/brand/terrain.ts`), as `Relief` draws it: water, shores, contours and the light on the slopes, at a cell a chunk, made once when the squares first come into view. Each square is a whole number of screen pixels a chunk, as many as fit its column. The clock runs only while the squares are on screen, and stops once the slowest has finished. Changing the thread count or the packs, or "Generate again", starts it over. With reduced motion every square is whole.
+
+Under them a band across the window is one tick (`src/components/site/tick-band.tsx`): its 50 ms are the window's width, and what 100 players took of it is marked to scale at its left end, solid to the mean, half-tone to the 99th percentile and a line at the longest, from `DATA.bots.windows`. It's plain CSS.
 
 ### Restarts and crashes
 
-The first section under the hero is hot restarts and crash recovery: a short lead and a stats row, as Performance has. The numbers are from `docs/hosting.md`. `uptime()` in `src/lib/repo.ts` reads two of its tables: the first `restart` row of "How long it takes", and the crash runs in "What a crash costs a player" with the line under it that says how many runs each column had. If one moves or changes shape the build stops with an error saying which, rather than show numbers the doc no longer has. A new measurement in the doc reaches the page with the next build. The "items lost or duplicated: 0" tile shows only while the doc's table says none were. Everything else about restarts and crashes is on the docs page.
+The first section under the hero is hot restarts and crash recovery: a lead, two lanes of ticks and a stats row. The numbers are from `docs/hosting.md`. `uptime()` in `src/lib/repo.ts` reads two of its tables: the `restart` row of "How long it takes", and the crash runs in "What a crash costs a player" with the line under it that says how many runs each column had. If one moves or changes shape the build stops with an error saying which, rather than show numbers the doc no longer has. A new measurement in the doc reaches the page with the next build. The "items lost or duplicated: 0" tile shows only while the doc's table says none were. Everything else about restarts and crashes is on the docs page.
 
-The parity section's count of scenarios is the names in `known_scenario()` in `src/rig/session.calx`, rounded down to a hundred, so it stays true between deploys as scenarios are added.
+The lanes (`src/components/site/restart-strip.tsx`) draw a tick as it happens, 20 a second, the newest at the window's right edge, each a bar that moves left a step a tick. The upper lane is Calcite's and the lower one stops and saves as vanilla does. The line under a lane is its players' connection. "restart" freezes Calcite's lane for the measured freeze, about three ticks, with its line unbroken, and stops the lower lane, whose line goes to a dot a tick until "Start it again" is pressed. "Crash it" draws the ticks a crash rolls back half-tone, a third of a second in Calcite's lane and everything in view in the lower one, then holds Calcite's lane for the seconds players took to be back in play. What happened is said over each gap and moves with it. The page opens with a restart a few seconds back and the lower lane started again since, so the lanes say what they're for before anything is pressed. Left alone for nine seconds, the page restarts them itself, and starts the lower lane again two and a half seconds later, a wait that stands for someone doing it by hand and isn't a measurement. They run only while on screen. With reduced motion they're still, with a restart and a crash already drawn, and the buttons are gone.
+
+### The scenarios
+
+By "Vanilla parity", under the strip of steps, is a wall of squares (`src/components/site/scenario-wall.tsx`), one for each scenario the protocol bot plays on vanilla and on Calcite: the names in `known_scenario()` in `src/rig/session.calx`, in its order. They fill in as the wall comes into view. Then one at a time is picked out and named under the wall, a step every 1.4 seconds, well apart, so the names can be read without pointing. Pointing at a square names it, as do the arrow keys with the wall in focus. The count in the text beside it is rounded down to a hundred, so it stays true between deploys as scenarios are added; the wall has them all as of the last build.
+
+### The features' icons
+
+Each feature under "What it does" has a 16-cell icon from `src/lib/brand/icons.ts`, drawn on the server at 32 px. `FEATURE_ICONS` in the page names them in the order the dictionaries list the features.
 
 ### calcite.properties
 
@@ -131,6 +147,8 @@ Each page also says what it is in structured data, a JSON-LD script from `src/li
 
 The repo README's banner, drawn by `scripts/banner.tsx`, is the home page's first screen, 1600 by 704: the kicker and the name on the left, the lead (`SITE.lead`) on the right, and under them the hero's own flight, its first frame over the world `BANNER_SEED` makes (`firstFrame()` in `src/lib/brand/hero.ts`), which shares the hero's look, so a change to the hero shows in the banner the next time it's drawn. The lead is set in Bricolage's regular weight, from `src/app/fonts/BricolageGrotesque-Regular.woff`, Google Fonts' Latin subset. The brand guide draws the same header live.
 
+Social status posts (`scripts/post.tsx`) share the same fonts, Bayer dither, chart reveal, progress bar and voxel flight. Pass a JSON spec from `scripts/posts/` (`bun run post -- scripts/posts/phase-6.json`, with `--png`, `--mp4`, or `--out <prefix>` optional) to write a 1600 × 900 PNG and a 30 fps H.264 MP4 into `build/posts/`.
+
 ## How it's laid out
 
 ```text
@@ -140,7 +158,7 @@ src/app/               the root layout, icons, the site's card, robots.txt and t
 src/components/ui/     the components, each drawn in the brand's dither
 src/components/site/   pieces of the public pages: the header, the footer and its ground, the strip of steps, the tick band, the charts, the page and docs navs
 src/lib/               the brand's math and tiles, the Markdown parser, what's read from the repo
-scripts/               data.ts, tiles.ts and banner.tsx
+scripts/               data.ts, tiles.ts, banner.tsx, chart.tsx, post.tsx and posts/
 ```
 
 The internal pages' files end in `.internal.tsx`, which `next.config.ts` only counts as a page extension under `next dev` or with `CALCITE_INTERNAL=1`. A production build doesn't see them at all.
@@ -181,7 +199,7 @@ Every page also sends `Strict-Transport-Security` for the domain and its subdoma
 The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Next.js 16 works.
 
 - **What it needs:** the whole repo checked out, since the site reads `../docs`, `../bench`, `../cases`, `../plugins`, `../rig` and `../src` as it builds. Then `bun install` and `bun run build` in `site/`, and `next start` to serve it.
-- **Environment:** nothing. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included.
+- **Environment:** `CALCITE_PROFILES_DIR` (optional; defaults to `os.tmpdir()/calcite-profiles`). Set it to a persistent shared directory on the VPS (for example `/var/lib/calcite-profiles`) so uploaded profiles survive blue-green deploys. Also keep the origin locked to Cloudflare (upload rate limiting trusts `cf-connecting-ip`) and cap `/api/profiles` request bodies to 4 MiB at the reverse proxy. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included.
 - **When it deploys:** the VPS checks main every minute and builds only when something the site is built from changed since the last deploy: `site/`, or what it reads of the rest of the repo, the table above's sources. `docs/decisions.md`, which nearly every commit adds to, isn't among them, since it only names the decisions a page cites, and a page that cites a new one changes itself. Nor need `src/rig/session.calx` be, which most Phase 6 commits change: the home page reads only a count from it, rounded down to a hundred. A new build starts beside the running one and takes over only once it answers, so a deploy has no downtime, and a build that fails leaves the live site as it was.
 
 Every page is static except `/download`, which is regenerated in the background when it's more than an hour old.

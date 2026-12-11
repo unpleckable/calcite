@@ -769,7 +769,7 @@ fn load(facts: Facts, given: own JavaHashMap<String, Tag>, logs: mut List<Entry>
         // What the fixer warns of as it reads it, such as `V99.addNames`' warning, logged as it
         // upgrades it (CAL-777).
         var warned = List<String>()
-        let upgraded = fix_structure(root.copy(), version, mut warned)
+        let upgraded = fix_structure(root, version, mut warned)
         for w in warned {
             logs.push(Entry.warn(w.copy()))
         }
@@ -1146,7 +1146,7 @@ fn read_processor(facts: Facts, rd: Readers, value: Json) -> Processor ! String 
                 }
             }
             if found < 0 {
-                fail "Unknown element name:{name}"
+                fail "Unknown element name: {name}"
             }
             heightmap = found
         }
@@ -1218,7 +1218,7 @@ fn read_pos_rule(value: Json) -> PosRule ! String {
             } else if name == "z" {
                 axis = 2
             } else {
-                fail "Unknown element name:{name}"
+                fail "Unknown element name: {name}"
             }
         }
     }
@@ -1605,11 +1605,11 @@ pub fn tree_report(reported: List<(String, List<String>)>) -> String {
     var lines = List<String>()
     for (path, problems) in reported {
         if problems.len() == 1 {
-            lines.push("{path}: {problems[0]}")
+            lines.push("{path}: [Warning] {problems[0]}")
         } else {
             lines.push("{path}:")
             for p in problems {
-                lines.push("  {p}")
+                lines.push("  [Warning] {p}")
             }
         }
     }
@@ -1729,7 +1729,7 @@ fn place_entity<T: RandomSource>(r: mut Region, rand: mut T, entity: EntityInfo,
                 }
                 let inside = r.structures_at(cx, i32.saturate(py.floor()), cz)
                 var level = TapedRandom.from_lent(lent)
-                let made = mobs.placed_live(tag.copy(), px, py, pz, new_yaw, new_pitch, true, biome, r.noise_biome(cx, i32.saturate(py.floor()), cz), inside, mut level)
+                let made = mobs.placed_live(tag.copy(), px, py, pz, new_yaw, new_pitch, true, biome, biome, inside, mut level)
                 rand.put_back(level.given_back())
                 r.mobs = some(mobs)
                 if let tags = made {
@@ -1754,7 +1754,7 @@ fn place_entity<T: RandomSource>(r: mut Region, rand: mut T, entity: EntityInfo,
             err(_) => -1,
         }
         let inside = r.structures_at(cx, i32.saturate(py.floor()), cz)
-        let made = mobs.placed(tag.copy(), px, py, pz, new_yaw, new_pitch, s.finalize_entities, biome, r.noise_biome(cx, i32.saturate(py.floor()), cz), inside, mut r.random)
+        let made = mobs.placed(tag.copy(), px, py, pz, new_yaw, new_pitch, s.finalize_entities, biome, biome, inside, mut r.random)
         r.mobs = some(mobs)
         if let tags = made {
             for t in tags {
@@ -1832,7 +1832,7 @@ fn place_liquid(f: Facts, r: mut Region, x: i32, y: i32, z: i32, state: u32, flu
     if f.is_a(block, "SlabBlock") and (f.get_name(state, "type") ?? String()) == "double" {
         return false
     }
-    if f.get_bool(state, "waterlogged") or f.fluid(fluid) != WATER_FLUID {
+    if f.get_bool(state, "waterlogged") or not f.is_source_of(fluid, WATER_FLUID) {
         return false
     }
     let wet = try f.with_bool(state, "waterlogged", true)
@@ -2107,17 +2107,17 @@ fn aged<T: RandomSource>(f: Facts, info: Placing, mossiness: f32, random: mut T)
             let mossy = [try named_state(f, "mossy_stone_bricks"), try random_stairs(f, "mossy_stone_brick_stairs", mut random)]
             older = some(if random.next_float() < mossiness { mossy[usize.wrap(random.next_int_below(2))] } else { plain[usize.wrap(random.next_int_below(2))] })
         }
-    } else if f.in_set(info.state, f.tag("minecraft:stairs")) {
+    } else if f.in_tag(info.state, "minecraft:stairs") {
         if random.next_float() < 0.5f32 {
             let mossy = [try with_properties_of(f, "mossy_stone_brick_stairs", info.state), try named_state(f, "mossy_stone_brick_slab")]
             let plain = [try named_state(f, "stone_slab"), try named_state(f, "stone_brick_slab")]
             older = some(if random.next_float() < mossiness { mossy[usize.wrap(random.next_int_below(2))] } else { plain[usize.wrap(random.next_int_below(2))] })
         }
-    } else if f.in_set(info.state, f.tag("minecraft:slabs")) {
+    } else if f.in_tag(info.state, "minecraft:slabs") {
         if random.next_float() < mossiness {
             older = some(try with_properties_of(f, "mossy_stone_brick_slab", info.state))
         }
-    } else if f.in_set(info.state, f.tag("minecraft:walls")) {
+    } else if f.in_tag(info.state, "minecraft:walls") {
         if random.next_float() < mossiness {
             older = some(try with_properties_of(f, "mossy_stone_brick_wall", info.state))
         }
@@ -2313,7 +2313,7 @@ fn read_rotation(value: Json) -> i32 ! String {
     if name == "counterclockwise_90" {
         return COUNTERCLOCKWISE_90
     }
-    fail "Unknown element name:{name}"
+    fail "Unknown element name: {name}"
 }
 
 /// `FossilFeature.CODEC`.

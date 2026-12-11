@@ -10,7 +10,7 @@ import random.source.{RandomSource}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import worldgen.codec.{field, float_field, int_field, int_of, map_of, no_key, type_of}
-import worldgen.facts.{BlockSet, Facts, direction_named}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts, direction_named}
 import worldgen.interval.{Thrown}
 import worldgen.providers.{Anchor, anchor_field}
 import worldgen.access.{BlockAccess}
@@ -22,7 +22,7 @@ pub enum Pred {
     /// `matching_blocks`, `matching_block_tag`, `matching_fluids`, `replaceable` and `solid`:
     /// the block at the offset.
     Blocks { dx: i32, dy: i32, dz: i32, set: BlockSet }
-    Fluids { dx: i32, dy: i32, dz: i32, mask: u32 }
+    Fluids { dx: i32, dy: i32, dz: i32, mask: u32, has_state: bool, bad_state: bool, source: bool?, min_level: i32?, max_level: i32? }
     Replaceable { dx: i32, dy: i32, dz: i32 }
     Solid { dx: i32, dy: i32, dz: i32 }
     Biomes(List<i32>)
@@ -36,6 +36,7 @@ pub enum Pred {
     Unobstructed
     HeightRange { min: Anchor, max: Anchor }
     Volume { min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32, of: Box<Pred> }
+    BelowHeightmap(i32)
 }
 
 /// What reading a predicate needs: the block, fluid and biome registries by name.
@@ -62,7 +63,72 @@ pub fn read_pred(facts: Facts, rd: Readers, value: Json) -> Pred ! String {
     if kind == "minecraft:matching_fluids" {
         let (dx, dy, dz) = try offset(m, "offset")
         let v = field(m, "fluids") else fail no_key("fluids", m)
-        return Pred.Fluids { dx: dx, dy: dy, dz: dz, mask: try read_fluids(rd.fluids, v) }
+        var has_state = false
+        var bad_state = false
+        var source: bool? = none
+        var min_level: i32? = none
+        var max_level: i32? = none
+        if let sv = field(m, "state") {
+            let props = try map_of(sv)
+            if not props.is_empty() {
+                has_state = true
+                for prop in props {
+                    if prop.key == "source" {
+                        if let text = as_string(prop.value) {
+                            if text == "true" {
+                                source = some(true)
+                            } else if text == "false" {
+                                source = some(false)
+                            } else {
+                                bad_state = true
+                            }
+                        } else {
+                            bad_state = true
+                        }
+                    } else if prop.key == "level" {
+                        if let text = as_string(prop.value) {
+                            if let lvl = i32.parse(text) {
+                                min_level = some(lvl)
+                                max_level = some(lvl)
+                            } else {
+                                bad_state = true
+                            }
+                        } else {
+                            match map_of(prop.value) {
+                                ok(rm) => {
+                                    if let lo_v = field(rm, "min") {
+                                        if let lo_s = as_string(lo_v) {
+                                            if let lo = i32.parse(lo_s) {
+                                                min_level = some(lo)
+                                            } else {
+                                                bad_state = true
+                                            }
+                                        } else {
+                                            bad_state = true
+                                        }
+                                    }
+                                    if let hi_v = field(rm, "max") {
+                                        if let hi_s = as_string(hi_v) {
+                                            if let hi = i32.parse(hi_s) {
+                                                max_level = some(hi)
+                                            } else {
+                                                bad_state = true
+                                            }
+                                        } else {
+                                            bad_state = true
+                                        }
+                                    }
+                                },
+                                err(_) => bad_state = true,
+                            }
+                        }
+                    } else {
+                        bad_state = true
+                    }
+                }
+            }
+        }
+        return Pred.Fluids { dx: dx, dy: dy, dz: dz, mask: try read_fluids(rd.fluids, v), has_state: has_state, bad_state: bad_state, source: source, min_level: min_level, max_level: max_level }
     }
     if kind == "minecraft:matching_biomes" {
         let v = field(m, "biomes") else fail no_key("biomes", m)
@@ -128,7 +194,22 @@ pub fn read_pred(facts: Facts, rd: Readers, value: Json) -> Pred ! String {
         }
         return Pred.Volume { min_x: ax, min_y: ay, min_z: az, max_x: bx, max_y: by, max_z: bz, of: Box(of) }
     }
+    if kind == "minecraft:below_heightmap" {
+        let v = field(m, "heightmap") else fail no_key("heightmap", m)
+        return Pred.BelowHeightmap(try read_heightmap_kind(v))
+    }
     fail "Unknown block predicate type: {kind}"
+}
+
+fn read_heightmap_kind(value: Json) -> i32 ! String {
+    let text = as_string(value) else fail "Not a string: {value}"
+    let names: List<String> = ["WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"]
+    for i in 0..names.len() {
+        if names[i] == text {
+            return i32.wrap(i)
+        }
+    }
+    fail "Unknown element name: {text}"
 }
 
 /// `test`: whether the predicate holds at the position.
@@ -138,6 +219,11 @@ pub fn read_pred(facts: Facts, rd: Readers, value: Json) -> Pred ! String {
 pub interface PredAccess {
     fn pred_biome(self, x: i32, y: i32, z: i32) -> i32 ! Thrown
     fn pred_outside(self, y: i32) -> bool
+    fn pred_height(self, facts: Facts, heightmap: i32, x: i32, z: i32) -> i32 ! Thrown {
+        _ = facts
+        _ = heightmap + x + z
+        return i32.MIN
+    }
 }
 
 impl PredAccess for Region {
@@ -148,15 +234,203 @@ impl PredAccess for Region {
     fn pred_outside(self, y: i32) -> bool {
         return self.outside(y)
     }
+
+    fn pred_height(self, facts: Facts, heightmap: i32, x: i32, z: i32) -> i32 ! Thrown {
+        return try self.wg_height(facts, heightmap, x, z)
+    }
+}
+
+pub fn test_region(e: Env, r: Region, p: Pred, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let Env { facts: facts, .. } = e
+    var has_block_op = 0u8
+    var bx = 0
+    var by = 0
+    var bz = 0
+    match p {
+        Pred.Blocks { dx, dy, dz, .. } => {
+            has_block_op = 1u8
+            bx = x + dx
+            by = y + dy
+            bz = z + dz
+        },
+        Pred.Fluids { dx, dy, dz, .. } => {
+            has_block_op = 2u8
+            bx = x + dx
+            by = y + dy
+            bz = z + dz
+        },
+        Pred.Replaceable { dx, dy, dz } => {
+            has_block_op = 3u8
+            bx = x + dx
+            by = y + dy
+            bz = z + dz
+        },
+        Pred.Solid { dx, dy, dz } => {
+            has_block_op = 4u8
+            bx = x + dx
+            by = y + dy
+            bz = z + dz
+        },
+        Pred.Biomes(ids) => {
+            let b = try r.pred_biome(x, y, z)
+            for id in ids {
+                if id == b {
+                    return true
+                }
+            }
+            return false
+        },
+        Pred.Sturdy { dx, dy, dz, direction } => {
+            return try sturdy_at(e, r, x + dx, y + dy, z + dz, direction)
+        },
+        Pred.Survives { dx, dy, dz, state } => return try can_survive(e, r, state, x + dx, y + dy, z + dz),
+        Pred.InsideWorld { dy, .. } => return u32.wrap(y + dy - r.min_y) < u32.wrap(r.height),
+        Pred.AnyOf(preds) => {
+            for q in preds {
+                if try test_region(e, r, q, x, y, z) {
+                    return true
+                }
+            }
+            return false
+        },
+        Pred.AllOf(preds) => {
+            for q in preds {
+                if not try test_region(e, r, q, x, y, z) {
+                    return false
+                }
+            }
+            return true
+        },
+        Pred.Not(q) => return not try test_region(e, r, q.value, x, y, z),
+        Pred.True => return true,
+        Pred.Unobstructed => return true,
+        Pred.HeightRange { min, max } => {
+            let lo = e.ctx.resolve(min)
+            let hi = e.ctx.resolve(max)
+            return y >= lo and y <= hi
+        },
+        Pred.Volume { min_x, min_y, min_z, max_x, max_y, max_z, of } => {
+            var ox = min_x
+            while ox <= max_x {
+                var oz = min_z
+                while oz <= max_z {
+                    var oy = min_y
+                    while oy <= max_y {
+                        if not try test_region(e, r, of.value, x + ox, y + oy, z + oz) {
+                            return false
+                        }
+                        oy += 1
+                    }
+                    oz += 1
+                }
+                ox += 1
+            }
+            return true
+        },
+        Pred.BelowHeightmap(heightmap) => return y < try r.pred_height(facts, heightmap, x, z),
+    }
+    var st = facts.ids.air_state
+    if r.chunk_reach == 1 {
+        let dx = u32.wrap((bx >> 4) - r.cx + 1)
+        let dz = u32.wrap((bz >> 4) - r.cz + 1)
+        if dx < 3u32 and dz < 3u32 {
+            let ry = by - r.min_y
+            if u32.wrap(ry) >= u32.wrap(r.height) {
+                st = facts.ids.void_air_state
+            } else {
+                let c = usize(dz * 3u32 + dx)
+                let sec = usize.wrap(ry >> 4)
+                let empty = if sec < 64usize {
+                    (r.chunks[c].non_air_mask & (1u64 << u64(sec))) == 0u64
+                } else {
+                    r.chunks[c].non_air[sec] == 0
+                }
+                if not empty {
+                    let idx = usize.wrap((ry << 8) | ((bz & 15) << 4) | (bx & 15))
+                    st = unsafe { u32(r.chunks[c].filled.states.as_ptr().add(idx).read()) }
+                }
+            }
+        } else {
+            st = try r.state(facts, bx, by, bz)
+        }
+    } else {
+        st = try r.state(facts, bx, by, bz)
+    }
+    if has_block_op == 1u8 {
+        if let Pred.Blocks { set, .. } = p {
+            return facts.in_set(st, set)
+        }
+        return false
+    }
+    if has_block_op == 2u8 {
+        if let Pred.Fluids { mask, has_state, bad_state, source, min_level, max_level, .. } = p {
+            let fl = facts.fluid(st)
+            if mask & (1u32 << fl) == 0 {
+                return false
+            }
+            if bad_state {
+                return false
+            }
+            if has_state and fl == EMPTY_FLUID {
+                return false
+            }
+            if let want_src = source {
+                if facts.is_source(st) != want_src {
+                    return false
+                }
+            }
+            if let lo = min_level {
+                if facts.fluid_amount(st) < lo {
+                    return false
+                }
+            }
+            if let hi = max_level {
+                if facts.fluid_amount(st) > hi {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+    if has_block_op == 3u8 {
+        return facts.replaceable(st)
+    }
+    return facts.is_solid(st)
 }
 
 pub fn test<R: BlockAccess + PredAccess>(e: Env, r: R, p: Pred, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: facts, .. } = e
     match p {
         Pred.Blocks { dx, dy, dz, set } => return facts.in_set(try r.state(facts, x + dx, y + dy, z + dz), set),
-        Pred.Fluids { dx, dy, dz, mask } => {
+        Pred.Fluids { dx, dy, dz, mask, has_state, bad_state, source, min_level, max_level } => {
             let s = try r.state(facts, x + dx, y + dy, z + dz)
-            return mask & (1u32 << facts.fluid(s)) != 0
+            let fl = facts.fluid(s)
+            if mask & (1u32 << fl) == 0 {
+                return false
+            }
+            if bad_state {
+                return false
+            }
+            if has_state and fl == EMPTY_FLUID {
+                return false
+            }
+            if let want_src = source {
+                if facts.is_source(s) != want_src {
+                    return false
+                }
+            }
+            if let lo = min_level {
+                if facts.fluid_amount(s) < lo {
+                    return false
+                }
+            }
+            if let hi = max_level {
+                if facts.fluid_amount(s) > hi {
+                    return false
+                }
+            }
+            return true
         },
         Pred.Replaceable { dx, dy, dz } => return facts.replaceable(try r.state(facts, x + dx, y + dy, z + dz)),
         Pred.Solid { dx, dy, dz } => return facts.is_solid(try r.state(facts, x + dx, y + dy, z + dz)),
@@ -216,6 +490,7 @@ pub fn test<R: BlockAccess + PredAccess>(e: Env, r: R, p: Pred, x: i32, y: i32, 
             }
             return true
         },
+        Pred.BelowHeightmap(heightmap) => return y < try r.pred_height(facts, heightmap, x, z),
     }
 }
 
@@ -400,7 +675,7 @@ pub fn list_of(value: Json) -> List<Json> ! String {
 /// `Direction.CODEC`.
 pub fn read_direction(value: Json) -> i32 ! String {
     let text = as_string(value) else fail "Not a string: {value}"
-    let d = direction_named(text) else fail "Unknown element name:{text}"
+    let d = direction_named(text) else fail "Unknown element name: {text}"
     return d
 }
 

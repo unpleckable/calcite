@@ -1,0 +1,100 @@
+---
+title: 配置
+description: 与原版一致的 server.properties、Calcite 专用的 calcite.properties、服务器图标以及访问控制列表。
+---
+
+# 配置
+
+Calcite 服务端目录结构与原版服务端一致，且按原版方式解析原版配置文件，因此可以直接迁入现有原版服务端目录而无需修改。Calcite 自身的专用配置存放在独立的 `calcite.properties` 文件中。
+
+## server.properties {#serverproperties}
+
+原版配置文件，按原版规则解析：优先按 UTF-8 读取，非合法 UTF-8 时回退至 ISO-8859-1，遵循 Java 的转义、续行与注释规则。缺失或解析失败的配置项会使用默认值。
+
+服务端启动时会按原版行为回写该文件，因此新建服务端会生成包含全部原版默认配置项的文件，除换行符外与原版服务端 jar 生成的结果逐字节一致。原版不读取的自定义键会被原样保留。
+
+Calcite 目前实际读取的配置项如下：
+
+| 配置项 | 说明 |
+| --- | --- |
+| `server-ip`, `server-port` | 监听地址与端口，默认端口为 25565 |
+| `online-mode` | 通过 Mojang 验证玩家账号，默认开启 |
+| `motd`, `max-players`, `enable-status`, `hide-online-players` | 服务器列表中展示的状态信息 |
+| `white-list` | 仅允许 `whitelist.json` 中的玩家与管理员加入，默认关闭 |
+| `level-name`, `level-seed`, `level-type`, `generate-structures` | 世界目录名以及新世界的生成参数 |
+| `gamemode`, `difficulty`, `hardcore` | 支持名称（如 `creative`）或原版数字编号 |
+| `view-distance`, `simulation-distance` | 玩家的视距与世界模拟距离（单位：区块） |
+| `network-compression-threshold`, `rate-limit` | 超过阈值的网络包会被压缩；每秒发包数超过 `rate-limit` 的玩家会被踢出 |
+| `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | 与原版一致的签名聊天、代理检测与跨服转移设置 |
+| `chat-spam-threshold-seconds`, `command-spam-threshold-seconds` | 限制玩家短时间内连续发送聊天消息与命令的速率 |
+| `log-ips` | 设为 `false` 时日志中的所有地址均记录为 `IP hidden` |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `require-resource-pack`, `resource-pack-prompt` | 向玩家推送的资源包配置 |
+| `enable-code-of-conduct` | 玩家加入前按其客户端语言展示 `codeofconduct/` 目录下的 `.txt` 行为准则并要求确认 |
+| `bug-report-link` | 游戏暂停菜单中“报告漏洞”按钮指向的链接 |
+| `region-file-compression`, `sync-chunk-writes` | 区域文件的压缩与写入同步方式 |
+| `entity-broadcast-range-percentage` | 玩家可见实体的距离百分比（相对于各类实体的默认广播距离） |
+| `max-tick-time` | 单个游戏刻耗时超过该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告；设为 `-1` 可关闭 |
+
+其余原版配置项会按原版格式回写，并随着对应功能在 Calcite 中实装而逐步生效。
+
+## calcite.properties {#calciteproperties}
+
+Calcite 专用配置文件，格式与解析规则与 `server.properties` 相同。若文件不存在，服务端会自动生成一份，所有项均设为默认值并附带注释说明：
+
+<!-- calcite.properties -->
+
+导致服务端无法启动的错误配置（例如启用了转发但未提供密钥）会记录为 `Failed to start the minecraft server: ...`。
+
+## 服务器图标 {#the-server-icon}
+
+放置在 `server.properties` 同级的 `server-icon.png` 会作为图标显示在服务器列表中。与原版校验规则一致，图片必须为 64 × 64 像素的 PNG 格式。
+
+## 访问控制列表 {#who-may-join}
+
+Calcite 启动时会按原版格式读取以下名单文件；若文件不存在，则创建空文件：
+
+| 文件 | 内容 |
+| --- | --- |
+| `whitelist.json` | 开启 `white-list=true` 时允许加入的玩家（按 UUID 与名称） |
+| `ops.json` | 管理员列表，包含权限等级 `level` 以及是否可无视人数上限加入的 `bypassesPlayerLimit` |
+| `banned-players.json` | 封禁玩家列表，包含封禁原因及到期时间（如有） |
+| `banned-ips.json` | 封禁 IP 地址列表 |
+
+被拒玩家的提示文案与原版一致：告知已被封禁及原因与期限、不在白名单中或服务器已满。`ban`、`pardon`、`whitelist`、`op` 和 `deop` 命令会像原版一样更新并保存这些文件。手动修改名单文件后需重启服务端才会重新加载（白名单也可通过 `whitelist reload` 重新加载）。
+
+## 登录频率限制 {#tries-to-log-in}
+
+原版不对单个地址的登录尝试频率设限。在公开服务器上，可以在 `calcite.properties` 中设置 `login-throttle=4000`，拒绝距离上次尝试不足 4 秒的同一地址登录请求，并提示玩家稍候重试。
+
+## 语言 {#language}
+
+Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、重连与升级通知、预生成进度）以及 Calcite 样式控制台和服务端日志支持英语（`en`）、简体中文（`zh`）、日语（`ja`）、西班牙语（`es`）和巴西葡萄牙语（`pt`）。
+
+`calcite.properties` 默认设置为 `language=auto`：
+
+- 游戏内每位玩家会自动按其 Minecraft 客户端语言接收 Calcite 提示，暂未覆盖的语言回退至英语。
+- 交互式终端会自动识别系统语言环境变量（`LC_ALL`、`LC_MESSAGES`、`LANG`）；输出至管道、托管面板和 `logs/latest.log` 时继续保持原版格式兼容。
+- 显式设为 `language=zh`、`ja`、`es`、`pt` 或 `en`（也支持 `zh-CN`、`pt-BR` 等标准标签）即可固定服务端语言。
+- 管理员与控制台可通过 `/calcite language [auto|en|zh|ja|es|pt]` 实时查看或切换语言。
+- 若在 `calcite.properties` 中自定义修改了重启或崩溃提示文案，服务端会原样保留自定义文本而不会覆盖。
+
+## 心跳检测 {#heartbeat}
+
+为了在不收集任何指标的情况下统计活跃的 Calcite 服务端数量，服务端会在启动 3 分钟后及之后每小时向 `https://calcitemc.com/api/heartbeat` 发送一次极小的 HTTPS POST 请求。请求体仅包含保存在 `cache/heartbeat-id` 中的随机实例 UUID：
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+不会发送其他任何信息：不包含操作系统或硬件信息、玩家数量或名称、世界名、MOTD 或端口地址。接收端已关闭 HTTP 访问日志并移除转发 IP 请求头，仅记录 `(id, last_seen)` 用于统计 90 分钟窗口内的活跃服务端数。
+
+心跳在后台线程中运行并设有短超时，离线时静默失败，且不会在 `--replay` 或测试套件中运行。如需关闭，可在 `calcite.properties` 中设置 `heartbeat=false`。
+
+## 更新与跨版本升级 {#updates-and-upgrades}
+
+Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
+
+- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制备份为 `calcite.prev`，替换新二进制并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 回退到 `calcite.prev`，待插件商店上线后可使用 `update --plugins`。
+- `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`（`--no-backup` 可跳过），并在插件商店上线后包含插件升级（`--no-plugins` 可跳过），随后向玩家发送新版本提示并启动升级后的二进制。执行 `upgrade check` 可列出更新的 Minecraft 版本。
+
+版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。可在 `calcite.properties` 中配置 `auto-update=off|check|apply`（默认 `check`）、`auto-update-when=anytime|empty` 和 `auto-upgrade=false`。

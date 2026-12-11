@@ -26,7 +26,7 @@ import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
 import world.clip.{ResetFacts, border_shape, resets_fall}
 import world.collision.{Aabb, CollisionBlocks, full_block_at}
-import world.currents.{FlowFacts, InFluids, fluids_seen_in, push}
+import world.currents.{FlowFacts, InFluids, apply_impulses, current_impulse, fluids_seen_in}
 import world.inside.{Acted, GatewayExit, GatewayMove, Gateways, Movement, PortalProcess, Rain, Travel}
 import world.movement.{Mover, MovementStates, collide_with, moved, swept}
 import worldgen.facts.{BlockSet, EAST, Facts, NORTH, SOUTH, UP, WEST, step_x, step_y, step_z}
@@ -91,6 +91,9 @@ pub struct Moved {
     pub mx: f64
     pub my: f64
     pub mz: f64
+    /// `movementPart.to.y - movementPart.from.y` (`Entity.java:979`, CAL-1525): exact IEEE-754
+    /// position delta (`0.0` if the move was skipped below `1e-7`).
+    pub pos_dy: f64 = 0.0
     pub x_hit: bool
     pub z_hit: bool
     pub vertically: bool
@@ -255,6 +258,8 @@ pub struct Body {
     pub lava: f64 = 0.0
     pub water_eyes: bool = false
     pub lava_eyes: bool = false
+    pub in_swimmable: bool = false
+    pub swimmable_eyes: bool = false
     /// The top of the boat it rides, where that isn't under water, which its fluids are looked
     /// for above, `AbstractBoat.modifyPassengerFluidInteractionBox`, for its tick (CAL-530).
     pub boat_top: f64? = none
@@ -386,6 +391,8 @@ pub struct Body {
     pub air: i32 = 300
     pub invulnerable: bool = false
     pub portal_cooldown: i32 = 0
+    /// `Entity.extinguishSoundCooldown` (26.4, CAL-1523): 20-tick cooldown between extinguish fire sounds.
+    pub extinguish_cooldown: i32 = 0
     /// Whether its fire or freezing goes out without a sound, a fireball's,
     /// `Fireball.playEntityOnFireExtinguishedSound` (CAL-200).
     pub quiet_fire: bool = false
@@ -528,6 +535,7 @@ impl Body {
             self.vx = kx + 0.0
             self.vy = ky + 0.0
             self.vz = kz + 0.0
+            self.hold_still()
         }
         self.last_known = none
         self.xo = self.x
@@ -554,6 +562,7 @@ impl Body {
             self.vx = kx
             self.vy = ky
             self.vz = kz
+            self.hold_still()
         }
         self.teleport_set(x, y, z, DELTA_ROTATION, yaw, pitch)
         return some(Acted.Moved(GatewayMove { id: self.id, x: self.x, y: self.y, z: self.z, y_rot: self.y_rot, x_rot: self.x_rot, vx: self.vx, vy: self.vy, vz: self.vz, on_ground: self.on_ground, told: told, from: from, to: (x, y, z, yaw, pitch), relatives: DELTA_ROTATION, portal_sound: true }))
@@ -595,6 +604,7 @@ impl Body {
         self.vx = vx
         self.vy = vy
         self.vz = vz
+        self.hold_still()
         self.moves.clear()
     }
 
@@ -683,9 +693,9 @@ impl Body {
         return Aabb.of(self.x - half, bottom, self.z - half, self.x + half, bottom + f64(self.height), self.z + half)
     }
 
-    /// Whether it's in lava, `isInLava`: not on its first tick.
+    /// Whether it's in lava, `Entity.isInLava` (26.4, CAL-1523): no longer gated on `!firstTick`.
     pub fn in_lava(self) -> bool {
-        return not self.first_tick and self.lava > 0.0
+        return self.lava > 0.0
     }
 
     /// `getGravity`: none where it has no gravity.
@@ -771,6 +781,8 @@ impl Body {
         self.lava = r.lava
         self.water_eyes = r.water_eyes
         self.lava_eyes = r.lava_eyes
+        self.in_swimmable = r.swimmable
+        self.swimmable_eyes = r.swimmable_eyes
         let wet = r.water > 0.0
         if wet {
             self.reset_fall()
@@ -783,15 +795,24 @@ impl Body {
         if not pushed or self.still {
             return r.any
         }
+        // `EntityFluidInteraction.applyCurrentsTo` (26.4, CAL-1523): sum fluid impulses across all
+        // fluids before applying the single post-impulse `lengthSquared(vx + ix, vz + iz) < 9e-6` boost.
+        var (ix, iy, iz) = (0.0, 0.0, 0.0)
         if wet {
-            let (x, y, z) = push(r.water_current, 0.014, false, self.vx, self.vy, self.vz)
-            self.vx = x
-            self.vy = y
-            self.vz = z
+            let (wx, wy, wz) = current_impulse(r.water_current, 0.014, false)
+            ix = ix + wx
+            iy = iy + wy
+            iz = iz + wz
         }
         if r.lava > 0.0 {
             let scale = if fast_lava { 0.007 } else { 0.0023333333333333335 }
-            let (x, y, z) = push(r.lava_current, scale, false, self.vx, self.vy, self.vz)
+            let (lx, ly, lz) = current_impulse(r.lava_current, scale, false)
+            ix = ix + lx
+            iy = iy + ly
+            iz = iz + lz
+        }
+        if wet or r.lava > 0.0 {
+            let (x, y, z) = apply_impulses(ix, iy, iz, self.vx, self.vy, self.vz)
             self.vx = x
             self.vy = y
             self.vz = z
@@ -871,6 +892,7 @@ impl Body {
             self.vy = sy
             self.vz = out
         }
+        self.hold_still()
     }
 
     /// `Entity.move` by dx, dy, dz, for itself: through blocks with no physics, else as far as
@@ -886,7 +908,7 @@ impl Body {
         self.honey_fell = false
         let (sx, sy, sz) = self.unstuck_move(dx, dy, dz)
         let went = self.collide_move(f, m, t, blocks, sx, sy, sz) else return
-        if let fell = self.fall_check(went.my) {
+        if let fell = self.fall_check(went.pos_dy) {
             self.fell_on = some((fell, went.effect_state))
             var landed_on = went.effect_state
             if let (bx, by, bz) = self.support {
@@ -906,6 +928,44 @@ impl Body {
         self.bounce_after(f, m, t, went)
         self.emit_moved(f, t, blocks, went)
         self.slow_by_block(f, m, t, blocks)
+    }
+
+    /// 26.4 `Entity.move` without `checkFallDamage` (which now runs in `applyEffectsFromBlocks`
+    /// or `AbstractMinecart.move` after `applyEffectsFromBlocks`).
+    pub fn move_by_no_fall<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64) {
+        self.hit_ground = none
+        self.bounced_on = none
+        self.honey_fell = false
+        let (sx, sy, sz) = self.unstuck_move(dx, dy, dz)
+        let went = self.collide_move(f, m, t, blocks, sx, sy, sz) else return
+        if self.removed {
+            return
+        }
+        self.bounce_after(f, m, t, went)
+        self.emit_moved(f, t, blocks, went)
+        self.slow_by_block(f, m, t, blocks)
+    }
+
+    /// 26.4 `Entity.updateFallDistanceAndCheckFallDamage(dy, onGround, effectState, effectPos)`
+    /// against the current `getOnPosLegacy` block (used by `AbstractMinecart.move`).
+    pub fn check_fall_now<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, dy: f64) {
+        self.hit_ground = none
+        self.honey_fell = false
+        let (ex, ey, ez) = self.on_pos(f, t, blocks, 0.2f32)
+        let effect_state = blocks.collision_state(ex, ey, ez) ?? 0
+        if let fell = self.fall_check(dy) {
+            self.fell_on = some((fell, effect_state))
+            var landed_on = effect_state
+            if let (bx, by, bz) = self.support {
+                landed_on = blocks.collision_state(bx, by, bz) ?? 0
+            }
+            self.hit_ground = some(landed_on)
+            if f.is_a(f.block(effect_state), String("FarmlandBlock")) {
+                self.farmland_fall = some((fell, ex, ey, ez))
+            } else if f.is_a(f.block(effect_state), String("HoneyBlock")) {
+                self.honey_fell = true
+            }
+        }
     }
 
     /// `applyMovementEmissionAndPlaySound` after the move `went`, where it's heard or felt as it
@@ -988,7 +1048,9 @@ impl Body {
                 let heard_before = sounds.len()
                 if let state = s.state {
                     let (name, volume, pitch) = step_sound_of(state)
-                    sounds.push(EntitySound { sound: name, x: x, y: y, z: z, volume: volume * 0.15f32, pitch: pitch, source: self.sound_source })
+                    if not name.is_empty() {
+                        sounds.push(EntitySound { sound: name, x: x, y: y, z: z, volume: volume * 0.15f32, pitch: pitch, source: self.sound_source })
+                    }
                     if f.in_set(state, f.tag_or_empty(String("minecraft:crystal_sound_blocks"))) and self.tick_count >= self.chimed_at + 20 {
                         self.chime = self.chime * f32.nearest(java_pow(0.997, f64(self.tick_count - self.chimed_at)))
                         self.chime = (self.chime + 0.07f32).min(1.0f32)
@@ -1177,13 +1239,13 @@ impl Body {
     }
 
     /// The rest of `Entity.baseTick` after `handlePortal` for plain entities: powder snow,
-    /// fluids, fire, lava fall halving, and clearing `first_tick`.
+    /// fluids, fire, extinguish cooldown, and clearing `first_tick`.
     pub fn plain_base_tick_rest<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
         self.powder_snow_tick()
         _ = self.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
         _ = self.fire_tick(false)
-        if self.in_lava() {
-            self.fall = self.fall * 0.5
+        if self.extinguish_cooldown > 0 {
+            self.extinguish_cooldown -= 1
         }
         self.first_tick = false
     }
@@ -1246,9 +1308,14 @@ impl Body {
             self.put_out()
         }
         if ((burnt and not self.burning(immune)) or (froze and not freezing)) and not self.quiet_fire {
-            let a = self.random.next_float()
-            let b = self.random.next_float()
-            sounds.push(EntitySound { sound: String("entity.generic.extinguish_fire"), x: self.x, y: self.y, z: self.z, volume: 0.7f32, pitch: 1.6f32 + (a - b) * 0.4f32, source: self.sound_source })
+            if self.extinguish_cooldown <= 0 {
+                self.extinguish_cooldown = 20
+                if not self.extras.contains("Silent") {
+                    let a = self.random.next_float()
+                    let b = self.random.next_float()
+                    sounds.push(EntitySound { sound: String("entity.generic.extinguish_fire"), x: self.x, y: self.y, z: self.z, volume: 0.7f32, pitch: 1.6f32 + (a - b) * 0.4f32, source: self.sound_source })
+                }
+            }
         }
         if not self.burning(immune) and self.fire <= fire {
             self.fire = if self.player { -20 } else { 0 }
@@ -1335,15 +1402,18 @@ impl Body {
             mz = sz
         }
         let length = mx * mx + my * my + mz * mz
+        var pos_dy = 0.0
         if length > 1.0e-7 or asked - length < 1.0e-7 {
             if self.fall != 0.0 and length >= 1.0 {
                 self.reset_on_way(f, t, blocks, mx, my, mz)
             }
-            let went = Movement { from: (self.x, self.y, self.z), to: (self.x + mx, self.y + my, self.z + mz), asked: some((dx, dy, dz)) }
+            let to_y = self.y + my
+            pos_dy = to_y - self.y
+            let went = Movement { from: (self.x, self.y, self.z), to: (self.x + mx, to_y, self.z + mz), asked: some((dx, dy, dz)) }
             self.record_move(went)
             let was = self.block()
             self.x = self.x + mx
-            self.y = self.y + my
+            self.y = to_y
             self.z = self.z + mz
             // A shulker's put at its block's middle, `Shulker.setPos` (CAL-1202).
             self.centre(was)
@@ -1363,7 +1433,7 @@ impl Body {
         }
         let (ex, ey, ez) = self.on_pos(f, t, blocks, 0.2f32)
         let effect = blocks.collision_state(ex, ey, ez) ?? 0
-        return some(Moved { mx: mx, my: my, mz: mz, x_hit: x_hit, z_hit: z_hit, vertically: vertically, effect: (ex, ey, ez), effect_state: effect })
+        return some(Moved { mx: mx, my: my, mz: mz, pos_dy: pos_dy, x_hit: x_hit, z_hit: z_hit, vertically: vertically, effect: (ex, ey, ez), effect_state: effect })
     }
 
     // `recordMovement` of a move by mx, my, mz that took it there (CAL-1091): added to what's
@@ -1411,13 +1481,30 @@ impl Body {
         return (mx, my, mz)
     }
 
-    /// `Entity.checkFallDamage`'s fall, after moving `my` down or up: out of water, the way down
-    /// added to it, a float's worth; on the ground, forgotten. How far it had fallen as it landed,
-    /// where it landed from a fall, which a block's `fallOn` takes.
-    pub fn fall_check(mut self, my: f64) -> f64? {
-        if not self.in_water and my < 0.0 {
-            self.fall = self.fall - f64(f32.nearest(my))
+    /// `EntityFluidInteraction.getFallDistanceMultiplier` (26.4, CAL-1523): `0.0` in water,
+    /// `0.5` in lava, `1.0` otherwise.
+    pub fn fall_distance_multiplier(self) -> f64 {
+        if self.in_water {
+            return 0.0
         }
+        if self.in_lava() {
+            return 0.5
+        }
+        return 1.0
+    }
+
+    /// `Entity.updateFallDistanceAndCheckFallDamage` (26.4, CAL-1523): accumulates `f64` `-my`
+    /// when falling, multiplies by `fall_distance_multiplier()`, then on ground returns the fall
+    /// distance and resets it.
+    pub fn accumulate_fall(mut self, my: f64) {
+        if my < 0.0 {
+            self.fall = self.fall - my
+        }
+        self.fall = self.fall * self.fall_distance_multiplier()
+    }
+
+    pub fn fall_check(mut self, my: f64) -> f64? {
+        self.accumulate_fall(my)
         if not self.on_ground {
             return none
         }
@@ -1477,6 +1564,7 @@ impl Body {
             self.vz = self.vz * slowed
         }
         self.vy = (-0.05 - 0.08) * f64(0.98f32)
+        self.hold_still()
         self.reset_fall()
         return true
     }
@@ -1487,9 +1575,13 @@ impl Body {
     /// 1.8; inside, down 0.03 to 0.3, or up 0.06 to 0.7, its fall forgotten.
     pub fn bubble_column(mut self, drag: bool, above: bool) {
         if above {
-            self.vy = if drag { (self.vy - 0.03).max(-0.9) } else { (self.vy + 0.1).min(1.8) }
+            if not self.still {
+                self.vy = if drag { (self.vy - 0.03).max(-0.9) } else { (self.vy + 0.1).min(1.8) }
+            }
         } else {
-            self.vy = if drag { (self.vy - 0.03).max(-0.3) } else { (self.vy + 0.06).min(0.7) }
+            if not self.still {
+                self.vy = if drag { (self.vy - 0.03).max(-0.3) } else { (self.vy + 0.06).min(0.7) }
+            }
             self.reset_fall()
         }
     }
@@ -1731,6 +1823,7 @@ impl Body {
         self.vx = bx
         self.vy = by
         self.vz = bz
+        self.hold_still()
     }
 
     /// Whether its move bounced it, `bounced_on`, for its `BOUNCE` (CAL-424); and where it did,

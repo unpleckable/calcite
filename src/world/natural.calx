@@ -37,7 +37,7 @@ import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
 import resources.identifier.{Identifier}
 import world.chunk.{MOTION_BLOCKING_NO_LEAVES, WORLD_SURFACE}
-import world.collision.{Aabb, CollisionBlocks, CollisionStates}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision}
 import world.entity_facts.{AMBIENT, AXOLOTLS, COMPUTATION_LAND, CREATURE, FAR, FIRE_IMMUNE, IN_LAVA, IN_WATER, MISC, MONSTER, NO_RESTRICTIONS, ON_GROUND, PEACEFUL, SIGNAL_SOURCE, SUMMON, TypeFacts, UNDERGROUND_WATER_CREATURE, VALID_SPAWN_SHIFT, WATER_AMBIENT, WATER_CREATURE, categories, category_names, immune_tags, rules, state_spawn_facts, types}
 import world.clocks.{Clocks}
 import world.difficulty.{LocalDifficulty, Moon}
@@ -389,7 +389,7 @@ pub fn rule_of(name: String) -> Rule {
     if name == "Slime.checkSlimeSpawnRules" {
         return Rule.Slime
     }
-    if name == "Stray.checkStraySpawnRules" {
+    if name == "Stray.checkStraySpawnRules" or name == "Monster.checkColdVariantSpawnRules" {
         return Rule.Stray
     }
     if name == "Drowned.checkDrownedSpawnRules" {
@@ -474,6 +474,11 @@ pub interface SpawnLevel {
     fn surface(self, kind: i32, x: i32, z: i32) -> i32
     /// The biome at the block, by its ID, as `getBiome` zooms it.
     fn biome(mut self, x: i32, y: i32, z: i32) -> i32
+    /// The 16 × 16 × 16 biome at the block when its chunk is already held, falling back to
+    /// `noise_biome` without requiring `mut` (CAL-1518).
+    fn biome_loaded(self, x: i32, y: i32, z: i32) -> i32 {
+        return self.noise_biome(x >> 2, y >> 2, z >> 2)
+    }
     /// The biome of the quart, by its ID, as `getNoiseBiome` gives it.
     fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> i32
     /// The quart's chunk asked of the server's thread's chunk cache for `BIOMES`, as a positional
@@ -1060,6 +1065,8 @@ pub struct Mobs {
     pub polar_alternate: List<bool> = List<bool>()
     /// And whether it's in `#allows_tropical_fish_spawns_at_any_height` (CAL-201).
     pub tropical_anywhere: List<bool> = List<bool>()
+    /// Whether each biome's in `#spawns_cold_variants_underground` (26.4, CAL-1505).
+    pub cold_variants_underground: List<bool> = List<bool>()
     /// The structures that spawn their own mobs, by ID (CAL-309), and
     /// `NetherFortressStructure.FORTRESS_ENEMIES`.
     pub structures: Map<String, StructureSpawns> = Map<String, StructureSpawns>()
@@ -1342,7 +1349,8 @@ pub fn reinforce<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: Rando
             continue
         }
         // A drowned's may be in a liquid, `canSpawnInLiquids` (CAL-175).
-        if not n.collisions.no_collision_without_fluids(level, b, n.liquid) or not maker.no_entity_collision(b) or (made.species != DROWNED and n.any_fluid(level, b)) {
+        let ctx = EntityCollision { y: made.living.body.y, fall: made.living.body.fall, descending: made.living.body.shift, walks_on_snow: made.living.walks_on_snow() }
+        if not n.collisions.no_collision_for(n.facts, level, b, n.liquid, ctx) or not maker.no_entity_collision(b) or (made.species != DROWNED and n.any_fluid(level, b)) {
             continue
         }
         made.take_target(target)
@@ -1424,7 +1432,8 @@ pub fn summon_warden<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: R
         let b = warden.living.body.bounding_box()
         let half = f64(0.9f32) / 2.0
         let full = Aabb { min_x: wx - half, min_y: wy, min_z: wz - half, max_x: wx + half, max_y: wy + f64(2.9f32), max_z: wz + half }
-        if not n.any_fluid(level, b) and maker.unobstructed(b) and n.collisions.no_collision_without_fluids(level, full, n.liquid) and maker.no_entity_collision(full) {
+        let ctx = EntityCollision { y: wy, fall: warden.living.body.fall, descending: warden.living.body.shift, walks_on_snow: warden.living.walks_on_snow() }
+        if not n.any_fluid(level, b) and maker.unobstructed(b) and n.collisions.no_collision_for(n.facts, level, full, n.liquid, ctx) and maker.no_entity_collision(full) {
             maker.add(warden)
             return (heard, true)
         }
@@ -1452,7 +1461,7 @@ pub fn spawn_creaking<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: 
         let (wx, wy, wz) = (f64(sx) + 0.5, f64(sy), f64(sz) + 0.5)
         let half = f64(0.9f32) / 2.0
         let room = Aabb { min_x: wx - half, min_y: wy, min_z: wz - half, max_x: wx + half, max_y: wy + f64(2.7f32), max_z: wz + half }
-        if not n.collisions.no_collision_without_fluids(level, room, n.liquid) or not maker.no_entity_collision(room) {
+        if not n.collisions.no_collision_without_fluids(n.facts, level, room, n.liquid) or not maker.no_entity_collision(room) {
             continue
         }
         var creaking = maker.make(type_id, wx, wy, wz) else return none
@@ -1537,7 +1546,7 @@ fn golem_room<L: SpawnLevel, M: MobMaker>(n: Natural, level: L, maker: M, golem:
 // ground it may stand on, `isSolid` or powder snow (CAL-201).
 fn golem_states(facts: Facts, powder_snow: u32) -> (List<bool>, List<bool>) {
     var named = List<u32>()
-    for name in ["cobweb", "cactus", "glass_pane", "conduit", "ice", "tnt", "glowstone", "beacon", "sea_lantern", "frosted_ice", "tinted_glass", "glass"] {
+    for name in ["cobweb", "cactus", "glass_pane", "conduit", "ice", "tnt", "glowstone", "beacon", "sea_lantern", "frosted_ice", "tinted_glass", "glass", "brittle_ice"] {
         if let b = facts.block_named("minecraft:{name}") {
             named.push(b)
         }
@@ -1697,7 +1706,7 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                 let (hx, hy, hz) = (f64(px) + 0.5, f64(y), f64(pz) + 0.5)
                 let half = f64(1.7f32 / 2.0f32)
                 let camel = Aabb { min_x: hx - half, min_y: hy, min_z: hz - half, max_x: hx + half, max_y: hy + f64(2.375f32), max_z: hz + half }
-                o.camel_room = n.collisions.no_collision_without_fluids(level, camel, n.liquid) and maker.no_entity_collision(camel)
+                o.camel_room = n.collisions.no_collision_without_fluids(n.facts, level, camel, n.liquid) and maker.no_entity_collision(camel)
             }
             group = mob.finalize_spawn(group, o, mut maker, mut r)
             cluster += 1
@@ -1764,7 +1773,8 @@ fn spawn_room<L: SpawnLevel + CollisionBlocks, M: MobMaker>(n: Natural, place: S
         let (wx, wy, wz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         let half = f64(0.9f32) / 2.0
         let full = Aabb { min_x: wx - half, min_y: wy, min_z: wz - half, max_x: wx + half, max_y: wy + f64(2.9f32), max_z: wz + half }
-        return n.collisions.no_collision_without_fluids(level, full, n.liquid) and maker.no_entity_collision(full)
+        let ctx = EntityCollision { y: wy, fall: mob.living.body.fall, descending: mob.living.body.shift, walks_on_snow: mob.living.walks_on_snow() }
+        return n.collisions.no_collision_for(n.facts, level, full, n.liquid, ctx) and maker.no_entity_collision(full)
     }
     // An ocelot's, `Ocelot.checkSpawnObstruction`, at the sea's level or above, on a grass block
     // or leaves (CAL-201).
@@ -1989,15 +1999,14 @@ fn difficulty_at<L: SpawnLevel>(place: SpawnPlace, level: L, x: i32, y: i32, z: 
     return LocalDifficulty.new(place.difficulty, place.clock, local, moon)
 }
 
-// `getMoonBrightness(pos)` at the block x, y, z (CAL-1114): the moon in its quart's biome,
-// `getNoiseBiomeAtPosition`, where a biome sets the phase; the dimension's elsewhere.
+// `getMoonBrightness(pos)` at the block x, y, z (CAL-1114, CAL-1518): in 26.4 `EnvironmentAttributeSystem`
+// evaluates positional biome attributes via 16x16x16 `LevelReader.getBiome(x, y, z)`.
 fn moon_at<L: SpawnLevel>(place: SpawnPlace, level: L, x: i32, y: i32, z: i32) -> f32 {
     if not place.moon.varies() {
         return place.moon.dimension
     }
-    // Some biome sets the phase, so its read asks for the quart's chunk (CAL-1177).
     level.ask_noise_biome(x >> 2, z >> 2)
-    return place.moon.in_biome(level.noise_biome(x >> 2, y >> 2, z >> 2))
+    return place.moon.in_biome(level.biome_loaded(x, y, z))
 }
 
 // `SpawnContext.create` where the mob `mob` stands, the block x, y, z of the biome `biome`
@@ -2082,12 +2091,13 @@ fn right_distance<L: SpawnLevel>(place: SpawnPlace, level: L, chunk_x: i32, chun
 pub fn spawn_for_generation<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource, U: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, chunk_x: i32, chunk_z: i32, top: i32, ceiling: bool, r: mut T, region: mut U) -> i32? ! Thrown {
     let xo = chunk_x * 16
     let zo = chunk_z * 16
-    // `NATURAL_MOB_SPAWNS` reads the biome there in full, and the chance its quart's.
-    let list = fixed_biome_mobs(mobs, level.biome(xo, top, zo), CREATURE)
+    // In 26.4 both `NATURAL_MOB_SPAWNS` and `CREATURE_WORLD_GEN_SPAWN_PROBABILITY` evaluate at 16x16x16 `getBiome(xo, top, zo)` (CAL-1518).
+    let corner_biome = level.biome(xo, top, zo)
+    let list = fixed_biome_mobs(mobs, corner_biome, CREATURE)
     if list.is_empty() {
         return none
     }
-    let chance = creature_probability(mobs, level.noise_biome(xo >> 2, top >> 2, zo >> 2))
+    let chance = creature_probability(mobs, corner_biome)
     var total = 0
     for s in list {
         total += s.weight
@@ -2128,7 +2138,7 @@ pub fn spawn_for_generation<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
                     let b = Aabb { min_x: fx - half, min_y: f64(y), min_z: fz - half, max_x: fx + half, max_y: f64(y) + f64(t.height), max_z: fz + half }
                     // A box with a block in it, or spawn rules that don't hold, try again where
                     // it is, `continue`, with no wandering.
-                    if not n.collisions.no_collision_without_fluids(level, b, n.liquid) {
+                    if not n.collisions.no_collision_without_fluids(n.facts, level, b, n.liquid) {
                         continue
                     }
                     let bx = i32.saturate(fx.floor())
@@ -2404,7 +2414,7 @@ fn valid_position_for_type<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: Rand
     let fz = f64(z) + 0.5
     let half = f64(t.half_width)
     let b = Aabb { min_x: fx - half, min_y: f64(y), min_z: fz - half, max_x: fx + half, max_y: f64(y) + f64(t.height), max_z: fz + half }
-    return n.collisions.no_collision_without_fluids(level, b, n.liquid) and maker.no_entity_collision(b)
+    return n.collisions.no_collision_without_fluids(n.facts, level, b, n.liquid) and maker.no_entity_collision(b)
 }
 
 // `SpawnPlacements.isSpawnPositionOk`: the type's placement's check, within the border.
@@ -2538,7 +2548,7 @@ pub fn spawn_box(n: Natural, type_id: i32, x: f64, y: f64, z: f64) -> Aabb {
 /// Whether `b` meets no block of the level, as `noCollision` with no entity, as natural spawning
 /// checks a mob's room (CAL-408).
 pub fn spawn_box_free<L: SpawnLevel + CollisionBlocks>(n: Natural, level: L, b: Aabb) -> bool {
-    return n.collisions.no_collision_without_fluids(level, b, n.liquid)
+    return n.collisions.no_collision_without_fluids(n.facts, level, b, n.liquid)
 }
 
 // `SpawnPlacements.checkSpawnRules`: none in peaceful for a type that isn't allowed in it, then
@@ -2583,7 +2593,15 @@ fn spawn_rules_as<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place:
         Rule.ZombifiedPiglin => not place.peaceful and not n.facts.is(level.spawn_state(x, y - 1, z), n.nether_wart_block),
         Rule.Hoglin => not n.facts.is(level.spawn_state(x, y - 1, z), n.nether_wart_block),
         Rule.Ghast => not place.peaceful and r.next_int_below(20) == 0 and mob_rules(n, level, t, x, y, z),
-        Rule.Stray => try monster_rules(n, place, level, t, x, y, z, mut r) and sees_sky_over_snow(n, level, x, y, z),
+        Rule.Stray => {
+            let can_spawn = try monster_rules(n, place, level, t, x, y, z, mut r)
+            let biome = level.biome(x, y, z)
+            if biome >= 0 and usize.wrap(biome) < mobs.cold_variants_underground.len() and mobs.cold_variants_underground[usize.wrap(biome)] {
+                can_spawn
+            } else {
+                can_spawn and sees_sky_over_snow(n, level, x, y, z)
+            }
+        },
         Rule.Drowned => try drowned_rules(n, mobs, place, mut level, x, y, z, mut r, false, true, reinforcement),
         Rule.Silverfish => mob_rules(n, level, t, x, y, z) and no_player_within_5(place, x, y, z),
         Rule.Endermite => mob_rules(n, level, t, x, y, z) and no_player_within_5(place, x, y, z),
@@ -2821,9 +2839,9 @@ fn slime_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: Sp
     if place.peaceful {
         return false
     }
-    if flag_of(mobs.surface_slimes, level.biome(x, y, z)) and y > 50 and y < 70 {
-        let quart = level.noise_biome(x >> 2, y >> 2, z >> 2)
-        let chance = if quart >= 0 and usize.wrap(quart) < place.slime_chances.len() { place.slime_chances[usize.wrap(quart)] } else { 0.0f32 }
+    let b = level.biome(x, y, z)
+    if flag_of(mobs.surface_slimes, b) and y > 50 and y < 70 {
+        let chance = if b >= 0 and usize.wrap(b) < place.slime_chances.len() { place.slime_chances[usize.wrap(b)] } else { 0.0f32 }
         if r.next_float() < chance and raw_brightness(level, x, y, z, place.sky_darken) <= r.next_int_below(8) {
             return mob_rules(n, level, t, x, y, z)
         }

@@ -1,0 +1,100 @@
+---
+title: Configuración
+description: server.properties, calcite.properties, icono del servidor y listas de acceso.
+---
+
+# Configuración
+
+La carpeta de un servidor Calcite tiene el mismo aspecto que la de un servidor vanilla, y Calcite lee los archivos de vanilla igual que vanilla, así que puedes mover la carpeta de un servidor sin cambios. Los ajustes propios de Calcite van en su propio archivo, `calcite.properties`.
+
+## server.properties {#serverproperties}
+
+El archivo de vanilla, leído igual que lo lee vanilla: en UTF-8, o ISO-8859-1 si no lo es, con las reglas de Java para escapes, continuación de líneas y comentarios. Un ajuste que falta o no se puede analizar toma su valor predeterminado.
+
+Al iniciar, el servidor vuelve a escribir el archivo igual que vanilla, de modo que un servidor nuevo recibe todos los ajustes de vanilla en su valor predeterminado, byte a byte igual que lo escribe el jar de vanilla salvo por los saltos de línea. Las claves que vanilla no lee se conservan tal cual.
+
+Los ajustes que Calcite lee hasta ahora:
+
+| Ajuste | Qué hace |
+| --- | --- |
+| `server-ip`, `server-port` | Dónde escucha. 25565 por defecto |
+| `online-mode` | Verifica las cuentas de los jugadores con Mojang. Activado por defecto |
+| `motd`, `max-players`, `enable-status`, `hide-online-players` | Qué muestra la lista de servidores |
+| `white-list` | Deja entrar solo a los jugadores de `whitelist.json` y a los operadores. Desactivado por defecto |
+| `level-name`, `level-seed`, `level-type`, `generate-structures` | La carpeta del mundo y cómo se crea uno nuevo |
+| `gamemode`, `difficulty`, `hardcore` | Un nombre, como `creative`, o el número de vanilla |
+| `view-distance`, `simulation-distance` | Hasta dónde ven los jugadores y hasta dónde se simula el mundo, en chunks |
+| `network-compression-threshold`, `rate-limit` | Los paquetes mayores a este tamaño se comprimen; un jugador que envía más paquetes por segundo que `rate-limit` es expulsado |
+| `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | Chat firmado, comprobaciones de proxy y transferencias, como en vanilla |
+| `chat-spam-threshold-seconds`, `command-spam-threshold-seconds` | La ráfaga de mensajes de chat y comandos que puede enviar un jugador |
+| `log-ips` | `false` registra `IP hidden` para todas las direcciones |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `require-resource-pack`, `resource-pack-prompt` | El paquete de recursos que se ofrece a los jugadores |
+| `enable-code-of-conduct` | Muestra los archivos `.txt` de `codeofconduct/` a cada jugador en su idioma para que los acepte antes de entrar |
+| `bug-report-link` | El enlace que ofrece el menú de pausa del juego para reportar un error |
+| `region-file-compression`, `sync-chunk-writes` | Cómo se escriben los archivos de región |
+| `entity-broadcast-range-percentage` | A qué distancia ven los jugadores las entidades, como porcentaje del alcance de cada tipo |
+| `max-tick-time` | Un tick que se retrasa tantos milisegundos detiene el servidor y guarda un informe de fallo en `crash-reports/`. `-1` lo desactiva |
+
+El resto se vuelve a escribir igual que en vanilla y entra en uso a medida que lo que configuran llega a Calcite.
+
+## calcite.properties {#calciteproperties}
+
+Los ajustes propios de Calcite, en el mismo formato y leídos de la misma manera. Un servidor que no tiene este archivo crea uno, con cada ajuste en su valor predeterminado y un comentario sobre lo que hace:
+
+<!-- calcite.properties -->
+
+Un ajuste que impide arrancar el servidor, como el reenvío de proxy sin secreto, se registra como `Failed to start the minecraft server: ...`.
+
+## El icono del servidor {#the-server-icon}
+
+`server-icon.png`, junto a `server.properties`, es la imagen en la lista de servidores. Debe ser un PNG de 64 × 64, igual que lo valida vanilla.
+
+## Quién puede entrar {#who-may-join}
+
+Calcite lee las listas de vanilla al arrancar, en el formato en que vanilla las escribe, y crea una vacía cuando falta alguna:
+
+| Archivo | Qué contiene |
+| --- | --- |
+| `whitelist.json` | Los jugadores a los que `white-list=true` permite entrar, por UUID y nombre |
+| `ops.json` | Operadores, con su `level` y si pueden entrar con el servidor lleno (`bypassesPlayerLimit`) |
+| `banned-players.json` | Jugadores vetados, con el motivo y cuándo termina el veto, si caduca |
+| `banned-ips.json` | Direcciones vetadas |
+
+A los jugadores se les muestra el mismo mensaje que en vanilla: que están vetados, por qué y hasta cuándo, que no están en la whitelist o que el servidor está lleno. `ban`, `pardon`, `whitelist`, `op` y `deop` modifican las listas y las guardan, igual que en vanilla. Una lista editada a mano se vuelve a leer al iniciar el servidor, o para la whitelist con `whitelist reload`.
+
+## Intentos de inicio de sesión {#tries-to-log-in}
+
+Vanilla permite que una dirección intente iniciar sesión tantas veces como quiera. En un servidor público, `login-throttle=4000` en `calcite.properties` rechaza un intento desde una dirección que probó hace menos de 4 segundos, e indica al jugador que espere un momento.
+
+## Idioma {#language}
+
+Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`) y portugués de Brasil (`pt`).
+
+Por defecto `calcite.properties` usa `language=auto`:
+
+- En el juego, cada jugador recibe los mensajes de Calcite en el idioma de su cliente de Minecraft (con respaldo en inglés para idiomas aún no traducidos).
+- Las terminales interactivas detectan la configuración regional del sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); las tuberías, los paneles de alojamiento y `logs/latest.log` conservan la compatibilidad con vanilla.
+- Configurar `language=es`, `zh`, `ja`, `pt` o `en` (o etiquetas como `es-ES` y `pt-BR`) fija el idioma del servidor.
+- Los operadores y la consola pueden cambiar de idioma en vivo con `/calcite language [auto|en|zh|ja|es|pt]`.
+- Cualquier mensaje de reinicio o fallo personalizado en `calcite.properties` se respeta tal cual sin traducirse.
+
+## Heartbeat {#heartbeat}
+
+Para contar servidores Calcite activos sin recopilar métricas, el servidor envía una pequeña petición HTTPS POST a `https://calcitemc.com/api/heartbeat` 3 minutos después de iniciarse y una vez por hora después. El cuerpo contiene únicamente un UUID aleatorio por instalación guardado en `cache/heartbeat-id`:
+
+```json
+{"id":"123e4567-e89b-42d3-a456-426614174000"}
+```
+
+No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos.
+
+Se ejecuta en un hilo en segundo plano con tiempos de espera cortos, falla en silencio sin conexión y no se ejecuta en sesiones `--replay` ni del test rig. Para desactivarlo, configura `heartbeat=false` en `calcite.properties`.
+
+## Actualizaciones y cambios de versión {#updates-and-upgrades}
+
+Calcite separa las actualizaciones dentro de la misma versión de los saltos a una versión más nueva de Minecraft:
+
+- `update` descarga la compilación más reciente para tu versión actual de Minecraft, verifica su SHA-256 directamente contra `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, guarda el binario actual como `calcite.prev`, coloca el nuevo y hace un reinicio en caliente sin desconectar jugadores (en Linux y macOS; en Windows renombra el `.exe` en ejecución y reinicia limpiamente). Usa `update check` para solo comprobar, `update <tag>` para una compilación concreta, `update rollback` para volver a `calcite.prev` y `update --plugins` cuando la tienda de plugins esté disponible.
+- `upgrade` (o `upgrade <version>`) sube a una versión más reciente de Minecraft (rechaza retrocesos). Por defecto guarda una copia del mundo en `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` la omite), incluye actualizaciones de plugins cuando la tienda esté disponible (`--no-plugins` las omite), desconecta a los jugadores indicando la nueva versión y arranca el binario actualizado. Usa `upgrade check` para listar versiones más recientes de Minecraft.
+
+El descubrimiento de versiones consulta `https://calcitemc.com/api/releases.json` para evitar el límite de la API de GitHub en IPs de hosting compartido, mientras que los archivos y sumas SHA-256 se descargan directamente desde GitHub Releases. Configura `auto-update=off|check|apply` (`check` por defecto), `auto-update-when=anytime|empty` y `auto-upgrade=false` en `calcite.properties`.

@@ -27,17 +27,18 @@ module server.light_service
 import protocol.play.{LightData}
 import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.log.{Entry}
-import std.memory.{trim}
 import std.net.{Waker}
 import std.panic.{Panic, isolate_owned}
 import std.thread.{Task}
 import world.chunk.{BlockStates, Chunk}
 import world.flat.{FlatChunk}
-import world.light.{Layer, Light, LightChunks, SectionStates, SkySources, NO_CHUNK, light_sources, section_bytes, section_states}
+import world.light.{CompactLight, Layer, Light, LightChunks, SectionStates, SkySources, NO_CHUNK, light_sources, section_bytes, section_states}
 import world.pos.{ChunkPos}
 
 /// The most asks a step takes.
 pub const LIGHT_ASKS: usize = 4096
+
+extern "C" fn cx_alloc_idle()
 /// The most chunks a step lights, where vanilla's light thread runs up to 1,000 tasks a batch, two
 /// for each chunk it lights: 64, so a chunk ready to light is handed back lit a few milliseconds
 /// later, as what loads next waits for it, at a little more work a chunk than 500 at once (D265).
@@ -79,6 +80,9 @@ pub enum LightAsk {
     /// The block at `x`, `y`, `z`, in the chunk at `k`, was set to `state`, as the level's
     /// `set_block` set it (D321).
     Block { k: i64, x: i32, y: i32, z: i32, state: u32 }
+    /// Batched body swap for `swap_body`: adopts `chunk` without per-block `set_block` CoW,
+    /// forgets cached section bytes, updates empty-section statuses, and checks light-differing blocks.
+    Swap { k: i64, chunk: Shared<Chunk>, forget_sections: List<i32>, status_changes: List<(i32, bool)>, light_blocks: List<(i32, i32, i32)> }
     /// The level wants the chunk at `k`'s light, for its packets, once it's initialized and each
     /// time it changes, until it's released or goes.
     Watch(i64)
@@ -107,7 +111,7 @@ pub struct LightDone {
     /// Those of them lit with any block lit by block light (CAL-1029).
     pub block_lit: List<i64> = List<i64>()
     /// The light of the chunks watched that were initialized, lit or changed, or asked for.
-    pub data: List<(i64, LightData)> = List<(i64, LightData)>()
+    pub data: List<(i64, CompactLight)> = List<(i64, CompactLight)>()
     /// For each chunk whose light was asked for to save it with, in the order they were asked,
     /// the light the engine has for it and whether it was lit (CAL-855).
     pub saves: List<SavedLight> = List<SavedLight>()
@@ -388,7 +392,7 @@ impl LightService {
         for k in self.sending {
             if self.watched.contains(k) and self.initialized.contains(k) {
                 let pos = unpacked(k)
-                done.data.push((k, self.light.light_data(pos.x, pos.z)))
+                done.data.push((k, self.light.compact_light_data(pos.x, pos.z)))
             }
         }
         self.sending.clear()
@@ -456,6 +460,7 @@ impl LightService {
                 }
             },
             LightAsk.Block { k, x, y, z, state } => self.block_set(k, x, y, z, state),
+            LightAsk.Swap { k, chunk, forget_sections, status_changes, light_blocks } => self.swap_chunk(k, chunk, forget_sections, status_changes, light_blocks),
             LightAsk.Watch(k) => {
                 self.watched.insert(k)
                 self.sending.insert(k)
@@ -545,6 +550,33 @@ impl LightService {
             self.table = some(t)
         }
         self.columns.slots.insert(k, LightBody.Changed(chunk, sources))
+    }
+
+    fn swap_chunk(mut self, k: i64, chunk: own Shared<Chunk>, forget_sections: List<i32>, status_changes: List<(i32, bool)>, light_blocks: List<(i32, i32, i32)>) {
+        let body = self.columns.slots.remove(k) else return
+        var sources = match body {
+            LightBody.Saved(_, s) => s,
+            LightBody.Changed(_, s) => s,
+            LightBody.Flat => {
+                var fresh_src = SkySources.new(chunk.value.min_y())
+                fresh_src.fill_from(chunk.value, self.columns.flat.states)
+                fresh_src
+            },
+        }
+        let pos = unpacked(k)
+        for sy in forget_sections {
+            self.light.forget_section_bytes(pos.x, sy, pos.z)
+        }
+        for (sy, empty) in status_changes {
+            self.light.update_section_status(pos.x, sy, pos.z, empty)
+            self.tasks += 1
+        }
+        for (bx, by, bz) in light_blocks {
+            _ = sources.update(chunk.value, self.columns.flat.states, bx & 15, by, bz & 15)
+            self.light.check_block(bx, by, bz)
+            self.tasks += 1
+        }
+        self.columns.slots.insert(k, LightBody.Saved(chunk, sources))
     }
 
     // The chunk at `k` went: its light goes too, as `updateChunkStatus` lets it go, for the next
@@ -848,7 +880,7 @@ impl Task for LightThread {
                                 waker.wake()
                             },
                         }
-                        trim()
+                        unsafe { cx_alloc_idle() }
                         quiet = true
                     }
                 }

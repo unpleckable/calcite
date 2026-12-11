@@ -14,7 +14,7 @@ import nbt.tag.{Accounter, FLIGHT, Tag, calcite_mark, copied_map, flight_duratio
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, Read, Refs, Then, same}
-import registry.codecs.{bool_codec, by_name, def, f32_codec, f64_codec, field, fixed_floats, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, particle, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3i}
+import registry.codecs.{bool_codec, by_name, def, dispense_behavior_list, f32_codec, f64_codec, field, fixed_floats, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, particle, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3i}
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
 import registry.registries.{Registries}
 import registry.songs.{JukeboxSong, Songs}
@@ -220,6 +220,7 @@ impl ItemCodecs {
         entity_fields(mut c)
         block_entity_fields(mut c)
         _ = predicate_types(mut c)
+        c.share_defs()
         return ItemCodecs {
             codecs: c,
             registries: registries,
@@ -241,9 +242,36 @@ impl ItemCodecs {
     /// again each time it's asked for, as a mob's tick asks for its held items' (CAL-570). Left as
     /// it was where they don't read.
     pub fn bind_defaults(mut self) {
-        if let ok(d) = read_item_defaults(self.codecs, self.registries.value) {
-            self.codecs.item_defaults = d
+        self.codecs.item_defaults = Shared(read_item_defaults_best_effort(self.codecs, self.registries.value))
+        // And the components every item shares, with what each item's own patch names, so a
+        // default the patch leaves as it's shared, as every item's `enchantments` is, is found
+        // without reading the item's defaults' JSON again each time a tick asks for it (#32).
+        self.codecs.shared_defaults = some(Shared(read_shared_defaults(self.codecs, self.registries.value)))
+        self.codecs.patch_keys = Shared(read_patch_keys(self.registries.value))
+    }
+
+    // The default component `name` of the item `item_id`, both whole IDs, where `bind_defaults`
+    // has read the shared ones and what each item's patch names, and the item's patch neither
+    // names it nor takes it away: the shared one, or none where none is shared, as
+    // `defaults_at` would read it from the item's defaults' JSON, which leaves it as it's shared
+    // (#32). Whether that could be said, with it; not for `item_model` and `item_name`, which
+    // each item's defaults set by its name, nor for an item that isn't known.
+    fn shared_default(self, item_id: String, name: String) -> (bool, Tag?) {
+        if name == "minecraft:item_model" or name == "minecraft:item_name" {
+            return (false, none)
         }
+        let read = self.codecs.shared_defaults else return (false, none)
+        let Tag.Compound(shared) = read.value else return (false, none)
+        let keys = self.codecs.patch_keys.value.find(item_id) else return (false, none)
+        for k in keys {
+            if k == name {
+                return (false, none)
+            }
+        }
+        if shared.contains(name.copy()) {
+            return (true, some(shared[name].copy()))
+        }
+        return (true, none)
     }
 
     /// `ComponentSerialization.CODEC` of `t`, a block entity's name, written back, or `none`
@@ -445,6 +473,14 @@ impl ItemCodecs {
         return self.parsed_reporting(at, t)
     }
 
+    /// `DataComponentMap.CODEC` (`DataComponentType.VALUE_MAP_CODEC`) of `t`, its value or
+    /// partial value as `TagValueInput.read` takes it, with the message of the error it reads
+    /// with (CAL-1424).
+    pub fn component_map_reporting(self, t: Tag) -> (Tag?, String?) {
+        let at = self.codecs.find(String("component map")) else return (none, none)
+        return self.parsed_reporting(at, t)
+    }
+
     /// The block state `t` holds, as `state_of` reads it, with the message `BlockState.CODEC`
     /// fails with where it doesn't read (CAL-906); none of either without the block states.
     pub fn state_reporting(self, t: Tag) -> (u32?, String?) {
@@ -492,6 +528,44 @@ impl ItemCodecs {
     /// `ItemStack.getMaxStackSize` of `stack`, as `stack` gives it: its `max_stack_size`, 1 where
     /// it has none.
     pub fn max_stack_size(self, stack: Tag) -> i32 {
+        let Tag.Compound(m) = stack else return 1
+        if m.contains(String("components")) {
+            match m[String("components")] {
+                Tag.Compound(patch) => {
+                    if patch.contains(String("minecraft:max_stack_size")) {
+                        return match patch[String("minecraft:max_stack_size")] {
+                            Tag.Int(n) => n,
+                            _ => 1,
+                        }
+                    }
+                    if patch.contains(String("!minecraft:max_stack_size")) {
+                        return 1
+                    }
+                },
+                _ => {},
+            }
+        }
+        if not m.contains(String("id")) {
+            return 1
+        }
+        let given = match m[String("id")] {
+            Tag.Str(s) => s.copy(),
+            _ => return 1,
+        }
+        if self.codecs.item_defaults.value.contains(given.copy()) {
+            return match self.codecs.item_defaults.value[given] {
+                Tag.Compound(d) => if d.contains(String("minecraft:max_stack_size")) {
+                    match d[String("minecraft:max_stack_size")] {
+                        Tag.Int(n) => n,
+                        _ => 1,
+                    }
+                } else { 1 },
+                _ => 1,
+            }
+        }
+        if let fast = fast_default_max_stack(self.registries.value, given.copy()) {
+            return fast
+        }
         return match self.component(stack, String("minecraft:max_stack_size")) {
             some(Tag.Int(n)) => n,
             _ => 1,
@@ -823,6 +897,40 @@ impl ItemCodecs {
         return false
     }
 
+    /// Whether `stack` has any enchantment present in the world's `minecraft:enchantment`
+    /// registry, matching `not self.enchantments(stack).is_empty()` without copying defaults or
+    /// decoding enchantment definitions (#32).
+    pub fn has_enchantments(self, stack: Tag) -> bool {
+        let Tag.Compound(m) = stack else return false
+        if not m.contains("components") {
+            return false
+        }
+        let Tag.Compound(patch) = m["components"] else return false
+        if not patch.contains("minecraft:enchantments") {
+            return false
+        }
+        let Tag.Compound(levels) = patch["minecraft:enchantments"] else return false
+        if levels.is_empty() {
+            return false
+        }
+        let place = self.registries.value.find(String("minecraft:enchantment")) else return false
+        for (k, _) in levels {
+            let key = match Identifier.parse(k.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            let n = self.registries.value.synced[place].id(key) else continue
+            let i = usize.wrap(n)
+            if i >= self.registries.value.synced[place].contents.len() {
+                continue
+            }
+            if not self.registries.value.synced[place].contents[i].is_empty() and self.registries.value.synced[place].contents[i][0] == 10 {
+                return true
+            }
+        }
+        return false
+    }
+
     /// `stack`'s `enchantments`, as `EnchantmentHelper.runIterationOnItem` visits them: each one
     /// the world's registries have, with its level and its definition as their contents have it,
     /// in the order its component has them (D375).
@@ -856,11 +964,51 @@ impl ItemCodecs {
         return some(m.copy())
     }
 
+    /// The decoded NBT tag of entry `name` in the synchronized registry `registry` (e.g.
+    /// `"minecraft:dispense_behavior"` or `"minecraft:block_sound_set"`), or `none` if absent.
+    pub fn synced_entry_tag(self, registry: str, name: String) -> Tag? {
+        let place = self.registries.value.find(String(registry)) else return none
+        let key = match Identifier.parse(name) {
+            ok(i) => i,
+            err(_) => return none,
+        }
+        let n = self.registries.value.synced[place].id(key) else return none
+        if usize.wrap(n) >= self.registries.value.synced[place].contents.len() {
+            return none
+        }
+        var at: usize = 0
+        var accounter = Accounter.unlimited()
+        return match read_any(self.registries.value.synced[place].contents[usize.wrap(n)], mut at, mut accounter) {
+            ok(t) => some(t),
+            err(_) => none,
+        }
+    }
+
+    /// The entry names (as `"namespace:path"`) in tag `tag` of the synchronized registry
+    /// `registry` (e.g. `"minecraft:block_sound_set"`, `"minecraft:sounds_wooden"`).
+    pub fn synced_tag_names(self, registry: str, tag: str) -> List<String> {
+        var out = List<String>()
+        let place = self.registries.value.find(String(registry)) else return out
+        let parsed = match Identifier.parse(String(tag)) {
+            ok(i) => i,
+            err(_) => return out,
+        }
+        for v in self.registries.value.synced[place].tag_ids(parsed) {
+            if v >= 0 and usize.wrap(v) < self.registries.value.synced[place].entries.len() {
+                out.push(self.registries.value.synced[place].entries[usize.wrap(v)].to_string())
+            }
+        }
+        return out
+    }
+
     /// `enchantments`, each with its name, as `minecraft:frost_walker` (D524).
     pub fn named_enchantments(self, stack: Tag) -> List<(String, i32, JavaHashMap<String, Tag>)> {
         var out = List<(String, i32, JavaHashMap<String, Tag>)>()
         let found = self.component(stack, String("minecraft:enchantments")) else return out
         let Tag.Compound(levels) = found else return out
+        if levels.is_empty() {
+            return out
+        }
         let place = self.registries.value.find(String("minecraft:enchantment")) else return out
         for (k, v) in levels {
             let key = match Identifier.parse(k.copy()) {
@@ -954,6 +1102,19 @@ impl ItemCodecs {
     /// The item `item_id`'s own component `name`, both whole IDs, as its default components have
     /// it, or none where it has none (CAL-153).
     pub fn default_component(self, item_id: String, name: String) -> Tag? {
+        if self.codecs.item_defaults.value.contains(item_id.copy()) {
+            return match self.codecs.item_defaults.value[item_id] {
+                Tag.Compound(d) => if d.contains(name.copy()) { some(d[name].copy()) } else { none },
+                _ => none,
+            }
+        }
+        let (known, shared) = self.shared_default(item_id, name)
+        if known {
+            return shared
+        }
+        if not item_may_have_default(self.registries.value, item_id.copy(), name.copy()) {
+            return none
+        }
         let defaults = defaults_of(self.codecs, item_id, self.registries.value) else return none
         if defaults.contains(name.copy()) {
             return some(defaults[name].copy())
@@ -992,11 +1153,18 @@ impl ItemCodecs {
             _ => return none,
         }
         // Read where `bind_defaults` keeps them, not copied whole (CAL-570).
-        if self.codecs.item_defaults.contains(given.copy()) {
-            return match self.codecs.item_defaults[given] {
+        if self.codecs.item_defaults.value.contains(given.copy()) {
+            return match self.codecs.item_defaults.value[given] {
                 Tag.Compound(d) => if d.contains(name.copy()) { some(d[name].copy()) } else { none },
                 _ => none,
             }
+        }
+        let (known, shared) = self.shared_default(given, name)
+        if known {
+            return shared
+        }
+        if not item_may_have_default(self.registries.value, given.copy(), name.copy()) {
+            return none
         }
         let defaults = defaults_of(self.codecs, given, self.registries.value) else return none
         if defaults.contains(name.copy()) {
@@ -1245,8 +1413,8 @@ fn field_of(value: Json, name: str) -> Json? {
 /// The default components of the item `item_id`, a whole ID, from `c.item_defaults` where they've
 /// been read, or read now where `c.defaults_bound`, or `none`.
 pub fn defaults_of(c: Codecs, item_id: String, r: Registries) -> JavaHashMap<String, Tag>? {
-    if c.item_defaults.contains(item_id.copy()) {
-        return match c.item_defaults[item_id] {
+    if c.item_defaults.value.contains(item_id.copy()) {
+        return match c.item_defaults.value[item_id] {
             Tag.Compound(m) => some(m.copy()),
             _ => none,
         }
@@ -1343,6 +1511,138 @@ pub fn read_item_defaults(c: Codecs, r: Registries) -> Map<String, Tag> ! String
     return out
 }
 
+// The default components every item shares, `shared_components`, read with the component map as
+// `defaults_at` reads them with an item's own, `Tag.End` where they don't read (#32).
+fn read_shared_defaults(c: Codecs, r: Registries) -> Tag {
+    let at = c.find(String("component map")) else return Tag.End
+    let shared = match parse(String(shared_components())) {
+        some(Json.Object(m)) => m,
+        _ => return Tag.End,
+    }
+    let input = if c.nbt { Tag.from_json(Json.Object(shared)).to_typed_json() } else { Json.Object(shared) }
+    var refs = Refs.new()
+    var got = c.read(at, input, r, mut refs)
+    if let _ = got.error.take() {
+        return Tag.End
+    }
+    return got.value.take() ?? Tag.End
+}
+
+// The components each item's own patch of the shared ones names, by the item's ID, with any
+// leading `!` stripped (#32). An item whose patch doesn't read as a JSON object isn't there.
+fn read_patch_keys(r: Registries) -> Map<String, List<String>> {
+    var out = Map<String, List<String>>()
+    let b = r.find_builtin(String("item")) else return out
+    let names = r.builtin[b].entries.copy()
+    let patches = item_patches()
+    for i in 0..names.len().min(patches.len()) {
+        let Json.Object(members) = parse(String(patches[i])) ?? Json.Null else continue
+        var keys = List<String>()
+        for m in members {
+            let key = if m.key.starts_with("!") { m.key[1..].copy() } else { m.key.copy() }
+            keys.push(key)
+        }
+        out.insert(names[i].to_string(), keys)
+    }
+    return out
+}
+
+// Reads `minecraft:max_stack_size` straight out of `item_patches()[i]` without parsing full
+// item default JSON: shared default is 64 unless overridden or removed (`!minecraft:max_stack_size`).
+fn fast_default_max_stack(r: Registries, item_id: String) -> i32? {
+    let b = r.find_builtin(String("item")) else return none
+    let ident = match Identifier.parse(item_id) {
+        ok(n) => n,
+        err(_) => return none,
+    }
+    let i = r.builtin[b].id(ident) else return none
+    let patches = item_patches()
+    if usize.wrap(i) >= patches.len() {
+        return none
+    }
+    let p = String(patches[usize.wrap(i)])
+    if p.contains("\"!minecraft:max_stack_size\"") {
+        return some(1)
+    }
+    let needle = String("\"minecraft:max_stack_size\":")
+    if let pos = p.find(needle.copy()) {
+        var idx = pos + needle.len()
+        var val: i32 = 0
+        var any = false
+        while idx < p.len() {
+            let ch = p.byte_at(idx)
+            if ch >= 48u8 and ch <= 57u8 {
+                val = val * 10 + i32(ch - 48u8)
+                any = true
+                idx += 1
+            } else {
+                break
+            }
+        }
+        if any {
+            return some(val)
+        }
+        return none
+    }
+    return some(64)
+}
+
+// Fast negative filter before `defaults_of` parses JSON: if `name` is neither in
+// `shared_components()` nor `item_model`/`item_name` nor present in the item's raw JSON patch,
+// the item cannot have default component `name`.
+fn item_may_have_default(r: Registries, item_id: String, name: String) -> bool {
+    if name == "minecraft:item_model" or name == "minecraft:item_name" {
+        return true
+    }
+    let quoted = "\"{name}\""
+    if String(shared_components()).contains(quoted.copy()) {
+        return true
+    }
+    let b = r.find_builtin(String("item")) else return true
+    let ident = match Identifier.parse(item_id) {
+        ok(n) => n,
+        err(_) => return false,
+    }
+    let i = r.builtin[b].id(ident) else return false
+    let patches = item_patches()
+    if usize.wrap(i) >= patches.len() {
+        return false
+    }
+    return String(patches[usize.wrap(i)]).contains(quoted)
+}
+
+// Pre-caches only the small set of hot default-component items (e.g. mob heads with
+// `minecraft:mob_visibility`) in <1 ms instead of parsing all 1,400+ item patches on join;
+// all other items use `item_may_have_default` fast negative filtering + `defaults_of`.
+fn read_item_defaults_best_effort(c: Codecs, r: Registries) -> Map<String, Tag> {
+    var out = Map<String, Tag>()
+    let at = c.find(String("component map")) else return out
+    let b = r.find_builtin(String("item")) else return out
+    let names = r.builtin[b].entries.copy()
+    let patches = item_patches()
+    let count = names.len().min(patches.len())
+    let shared = match parse(String(shared_components())) {
+        some(Json.Object(m)) => m,
+        _ => return out,
+    }
+    let blocks = block_named_items()
+    var next_block: usize = 0
+    for i in 0..count {
+        var block_named = false
+        if next_block < blocks.len() and usize(blocks[next_block]) == i {
+            block_named = true
+            next_block += 1
+        }
+        let p = String(patches[i])
+        if p.contains("mob_visibility") {
+            if let ok(defaults) = defaults_at(c, at, r, names[i].copy(), patches[i], shared, block_named) {
+                out.insert(names[i].to_string(), defaults)
+            }
+        }
+    }
+    return out
+}
+
 // `PatchKey.CODEC`: a type's ID, with `!` before it for one taken away, which must be a type that's
 // saved. One that doesn't parse is looked for as `null`, as `Identifier.tryParse` gives it.
 fn read_key(c: Codecs, value: Json, _r: Registries) -> Read {
@@ -1389,6 +1689,8 @@ fn component_codecs(c: mut Codecs) -> List<(String, usize)> {
     let items = holder_set(mut c, "minecraft:item")
     let swing = swing_animation(mut c)
     let resolvable = resolvable_int(mut c)
+    let dispense_list = dispense_behavior_list(mut c)
+    let dispense = c.add(Codec.Holder(HolderCodec { registry: "minecraft:dispense_behavior", inline: some(dispense_list) }))
     let list: List<(String, usize)> = [
         ("custom_data", custom),
         ("max_stack_size", int_within(mut c, 1, 99)),
@@ -1433,6 +1735,7 @@ fn component_codecs(c: mut Codecs) -> List<(String, usize)> {
         ("interact_animation", swing),
         ("block_transformer", fixed(mut c, "minecraft:block_transformer")),
         ("villager_food", record1(mut c, "nutrition", positive)),
+        ("dispense_behavior", dispense),
         ("stored_enchantments", enchantments),
         ("dye", dye),
         ("dyed_color", rgb_int(mut c)),
@@ -2298,7 +2601,7 @@ fn consumable(c: mut Codecs) -> usize {
     let fields: List<Field> = [
         def("consume_seconds", non_negative_float(mut c), Tag.Float(1.6f32)),
         def("animation", animations, Tag.Str(String("eat"))),
-        def("sound", sound(mut c), Tag.Str(String("minecraft:entity.generic.eat"))),
+        opt("sound", sound(mut c)),
         def("has_consume_particles", bool_codec(mut c), Tag.Byte(1i8)),
         def("on_consume_effects", effects, Tag.List(List<Tag>())),
     ]
@@ -2337,7 +2640,7 @@ fn equippable(c: mut Codecs) -> usize {
     let sounds = sound(mut c)
     let fields: List<Field> = [
         req("slot", slots),
-        def("equip_sound", sounds, Tag.Str(String("minecraft:item.armor.equip_generic"))),
+        opt("equip_sound", sounds),
         opt("asset_id", id(mut c)),
         opt("camera_overlay", id(mut c)),
         opt("allowed_entities", holder_set(mut c, "minecraft:entity_type")),
@@ -2346,7 +2649,7 @@ fn equippable(c: mut Codecs) -> usize {
         def("damage_on_hurt", flag, Tag.Byte(1i8)),
         def("equip_on_interact", flag, Tag.Byte(0i8)),
         def("can_be_sheared", flag, Tag.Byte(0i8)),
-        def("shearing_sound", sounds, Tag.Str(String("minecraft:item.shears.snip"))),
+        opt("shearing_sound", sounds),
     ]
     return c.add(Codec.Record(fields))
 }
@@ -2687,7 +2990,11 @@ fn tooltip_display(c: mut Codecs) -> usize {
     let list = c.add(Codec.ListOf(Many { of: kinds }))
     let set = c.add(Codec.Then(Then { of: list, then: distinct, with: Tag.End }))
     let nothing: List<Tag> = []
-    let fields: List<Field> = [def("hide_tooltip", bool_codec(mut c), Tag.Byte(0i8)), def("hidden_components", set, Tag.List(nothing))]
+    let fields: List<Field> = [
+        def("split_lines", bool_codec(mut c), Tag.Byte(1i8)),
+        def("hide_tooltip", bool_codec(mut c), Tag.Byte(0i8)),
+        def("hidden_components", set, Tag.List(nothing)),
+    ]
     return c.add(Codec.Record(fields))
 }
 

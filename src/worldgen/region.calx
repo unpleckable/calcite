@@ -18,10 +18,11 @@ import random.any.{AnyRandom}
 import random.taped.{TapedRandom}
 import random.source.{RandomSource}
 import registry.components.{ItemCodecs}
-import registry.songs.{JukeboxSong}
+import registry.songs.{JukeboxSong, Songs}
 import server.log.{Entry}
 import std.palette.{BitStorage}
 import storage.chunk.{ChunkData, Upgrade}
+import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR}
 import world.chunk.{HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
 import world.pos.{BlockPos}
@@ -124,11 +125,16 @@ pub enum Placing {
     /// from `Level.random` mid-feature. Not replayed directly because the parent `Set` triggers
     /// `TntBlock.neighborChanged` -> `Level.prime_tnt` live on `Level`, consuming this turn.
     PrimeTnt(i32, i32, i32, f64)
-    /// A `DoorBlock` / `TrapDoorBlock` / `FenceGateBlock` toggle sound pitch float drawn
-    /// synchronously by `neighborChanged` during a runtime feature placement (CAL-1474). Not
-    /// replayed directly because the parent `Set`/`Destroy` triggers `toggle_sound` live on
-    /// `Level`, consuming this float.
+    /// A `DoorBlock` / `TrapDoorBlock` / `FenceGateBlock` / `BigDripleafBlock` /
+    /// `TripWireHookBlock` sound pitch float drawn synchronously during a runtime feature
+    /// placement (CAL-1474, CAL-1478). Not replayed directly because the parent `Set`/`Destroy`
+    /// triggers the live sound on `Level`, consuming this float.
     ToggleFloat(f32)
+    /// A `next_int_below` value drawn synchronously by `updateShape` (`CoralBlock`,
+    /// `CoralPlantBlock`, `CoralFanBlock`, `CoralWallFanBlock`, `GrowingPlantBodyBlock`) during a
+    /// runtime feature placement (CAL-1478). Not replayed directly because the parent
+    /// `Set`/`Destroy` runs `updateShape` live on `Level`, consuming this value.
+    ShapeInt(i32)
     /// Deferred `StructureTemplate.updateShapeAtEdge` for a runtime `TreeFeature` (CAL-1466),
     /// run live on `Level` after all `flags = 19` placements so `neighborChanged` states are seen.
     EdgeShape(i32, i32, i32, i32, i32, i32, List<bool>, i32)
@@ -158,6 +164,9 @@ pub struct RegionChunk {
     pub block_entities: List<BlockEntity>
     pub block_ticks: List<Tick>
     pub fluid_ticks: List<Tick>
+    // Lazy O(1) dedup index for scheduled ticks once a chunk accumulates >= 8 entries.
+    block_tick_set: OpenHashSet<u64>? = none
+    fluid_tick_set: OpenHashSet<u64>? = none
     pub entities: List<Tag>
     /// Whether its `WORLD_SURFACE_WG` and `OCEAN_FLOOR_WG` heightmaps were read, `get_height`,
     /// which a running level's chunk holds from then on as they were primed (CAL-472, CAL-912).
@@ -188,6 +197,8 @@ pub struct RegionChunk {
     pub pending_log: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
     /// Live light data for a chunk of the running level (CAL-1456); none during worldgen.
     pub light: LightData? = none
+    /// Per-block 16 × 16 × 16 biomes upscaled at `ChunkStatus.BIOMES` via `CachedChunkBiomeResolver`.
+    pub upscaled_biomes: List<BiomeContainer> = List<BiomeContainer>()
 }
 
 impl RegionChunk {
@@ -659,12 +670,19 @@ impl RegionChunk {
         let min_section = min_y >> 4
         var states: List<u16> = [u16.wrap(facts.ids.air_state); count * 4096]
         var placed: List<bool> = [false; count]
+        var saved_biomes = List<BiomeContainer?>()
+        for _ in 0..count {
+            saved_biomes.push(none)
+        }
         // From the last saved back, so the first found at a height is the one that's kept.
         while let popped = sections.pop() {
             var section = popped
             let i = section.y - min_section
             if i < 0 or usize.wrap(i) >= count or placed[usize.wrap(i)] {
                 continue
+            }
+            if let b = section.biomes.take() {
+                saved_biomes[usize.wrap(i)] = some(b)
             }
             let blocks = section.blocks.take() else continue
             placed[usize.wrap(i)] = true
@@ -687,6 +705,23 @@ impl RegionChunk {
         }
         let filled = Filled { min_y: min_y, height: height, states: states, ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
         var c = RegionChunk.of(facts, filled)
+        var all_biomes = true
+        for sb in saved_biomes {
+            if sb == none {
+                all_biomes = false
+                break
+            }
+        }
+        if all_biomes {
+            var ub = List<BiomeContainer>()
+            ub.reserve(count)
+            for sb in saved_biomes {
+                if let b = sb {
+                    ub.push(b.copy())
+                }
+            }
+            c.upscaled_biomes = ub
+        }
         for kind in [WORLD_SURFACE_WG, OCEAN_FLOOR_WG, WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES] {
             let k = usize.wrap(kind)
             let longs = maps[k].take() ?? List<i64>()
@@ -768,7 +803,7 @@ impl RegionChunk {
     /// to -1; with `old`'s block entities, ticks and entities, and `upgrade`, its `UpgradeData`, kept
     /// till it ticks. Its heightmaps are made from its blocks, as `buildTerrain` primes them.
     pub fn retrogen(facts: Facts, made: own Filled?, old: own RegionChunk, missing: List<i64>, upgrade: own Upgrade?, upgrading: bool) -> RegionChunk {
-        let RegionChunk { filled: old_filled, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, map_log: map_log, pending_log: pending_log, .. } = old
+        let RegionChunk { filled: old_filled, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, map_log: map_log, pending_log: pending_log, upscaled_biomes: old_biomes, .. } = old
         var f = padded(made ?? old_filled)
         let air = facts.ids.air_state
         var bedrock = air
@@ -791,6 +826,7 @@ impl RegionChunk {
         c.entities = entities
         c.upgrade = upgrade
         c.upgrading = upgrading
+        c.upscaled_biomes = old_biomes
         return c
     }
 
@@ -827,6 +863,8 @@ impl RegionChunk {
         unsafe {
             let sp = f.states.as_ptr()
             let ep = facts.table.entries_ptr()
+            var solid_u16: u16 = 0u16
+            var has_solid = false
             for s in 0..sections {
                 var n = 0
                 var plain = true
@@ -835,18 +873,52 @@ impl RegionChunk {
                     var i = base
                     let end = base + 4096
                     while i < end {
-                        let b0 = sp.add(i).read()
-                        let b1 = sp.add(i + 1).read()
-                        let b2 = sp.add(i + 2).read()
-                        let b3 = sp.add(i + 3).read()
-                        if (b0 | b1 | b2 | b3) != 0u16 {
-                            plain = false
-                            if b0 != 0u16 and (ep.add(usize(b0)).read() & AIR) == 0 { n += 1 }
-                            if b1 != 0u16 and (ep.add(usize(b1)).read() & AIR) == 0 { n += 1 }
-                            if b2 != 0u16 and (ep.add(usize(b2)).read() & AIR) == 0 { n += 1 }
-                            if b3 != 0u16 and (ep.add(usize(b3)).read() & AIR) == 0 { n += 1 }
+                        let p = sp.add(i)
+                        var any: u16 = 0u16
+                        for k in 0..16usize {
+                            any = any | p.add(k).read()
                         }
-                        i += 4
+                        if any == 0u16 {
+                            i += 16usize
+                            continue
+                        }
+                        plain = false
+                        if has_solid {
+                            var diff: u16 = 0u16
+                            for k in 0..16usize {
+                                diff = diff | (p.add(k).read() ^ solid_u16)
+                            }
+                            if diff == 0u16 {
+                                n += 16
+                                i += 16usize
+                                continue
+                            }
+                        }
+                        var j: usize = 0
+                        while j < 16usize {
+                            let b0 = p.add(j).read()
+                            let b1 = p.add(j + 1).read()
+                            let b2 = p.add(j + 2).read()
+                            let b3 = p.add(j + 3).read()
+                            if (b0 | b1 | b2 | b3) != 0u16 {
+                                if b0 == b1 and b0 == b2 and b0 == b3 {
+                                    if has_solid and b0 == solid_u16 {
+                                        n += 4
+                                    } else if (ep.add(usize(b0)).read() & AIR) == 0 {
+                                        n += 4
+                                        solid_u16 = b0
+                                        has_solid = true
+                                    }
+                                } else {
+                                    if b0 != 0u16 and (ep.add(usize(b0)).read() & AIR) == 0 { n += 1 }
+                                    if b1 != 0u16 and (ep.add(usize(b1)).read() & AIR) == 0 { n += 1 }
+                                    if b2 != 0u16 and (ep.add(usize(b2)).read() & AIR) == 0 { n += 1 }
+                                    if b3 != 0u16 and (ep.add(usize(b3)).read() & AIR) == 0 { n += 1 }
+                                }
+                            }
+                            j += 4usize
+                        }
+                        i += 16usize
                     }
                 } else {
                     for i in base..base + 4096 {
@@ -869,8 +941,7 @@ impl RegionChunk {
             }
         }
         if kept < sections {
-            let trimmed = first_states(f.states, kept * 4096)
-            f.states = trimmed
+            f.states.truncate(kept * 4096)
         }
         var finals = List<List<i32>>()
         var primed = List<bool>()
@@ -959,6 +1030,8 @@ pub struct Region {
     pub ore_data: List<f64>? = none
     pub ore_y_sq: List<f64>? = none
     pub ore_z_sq: List<f64>? = none
+    pub ore_min_y: List<i32>? = none
+    pub ore_max_y: List<i32>? = none
     pub place_pos: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
     pub place_idx: List<usize> = List<usize>()
     pub place_mod: List<(i32, i32, i32)>? = none
@@ -973,6 +1046,12 @@ pub struct Region {
     /// Live chest / trapped-chest opener counts snapshotted from `Level.container_openers` for
     /// runtime feature/tree placement (CAL-1474).
     pub open_counts: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
+    /// Live jukebox songs registry snapshotted from `Level.songs` for runtime feature/tree
+    /// placement (CAL-1478).
+    pub songs: Songs = Songs()
+    /// Pre-drawn `next_int_below` value fed to `update_shape` during a runtime `LiveUpdate.Shape`
+    /// step so `CoralBlock`/`GrowingPlantBodyBlock` draw from `Level.random` (CAL-1478).
+    pub shape_int_next: i32? = none
     /// Live moving piston collision pieces and `piston_whole` snapshotted from `Level.motions`
     /// for runtime feature/tree placement (CAL-1456).
     pub moving_pistons: OpenHashMap<i64, (List<(u32, f64, f64, f64)>?, bool)> = OpenHashMap<i64, (List<(u32, f64, f64, f64)>?, bool)>()
@@ -987,6 +1066,8 @@ pub struct Region {
     /// imposter, each place once, in order, which vanilla changes in the live chunk, for the level
     /// to take as they're left, `imposter_block_entities` (CAL-1245).
     pub imposter_data: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    /// Bitmask of chunks `0..15` modified during decoration (used to skip unmodified neighbor snapshots).
+    pub dirty_chunks: u16 = 0u16
 }
 
 /// A structure's piece, its structure's name and its box's corners, least and most.
@@ -1096,7 +1177,7 @@ impl Region {
     }
 
     /// The index of the chunk holding `x`, `z` among the nine, or `none` past them.
-    fn chunk_at(self, x: i32, z: i32) -> usize? {
+    pub fn chunk_at(self, x: i32, z: i32) -> usize? {
         let r = self.chunk_reach
         if r == 1 {
             let dx = u32.wrap((x >> 4) - self.cx + 1)
@@ -1200,6 +1281,9 @@ impl Region {
             return
         }
         let c = self.chunk_at(x, z) else return
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         self.note(Placing.Section(x, y, z, state))
         let i = index(self.min_y, x, y, z)
         // Into the full chunk an imposter wraps, whose sections it gives, noted for the level to
@@ -1352,14 +1436,24 @@ impl Region {
         return some(legacy)
     }
 
-    /// Records the `nextFloat()` drawn by `DoorBlock` / `TrapDoorBlock` / `FenceGateBlock`
-    /// `playSound` synchronously during a runtime feature placement (CAL-1474).
+    /// Records the `nextFloat()` drawn by `DoorBlock` / `TrapDoorBlock` / `FenceGateBlock` /
+    /// `BigDripleafBlock` / `TripWireHookBlock` synchronously during a runtime feature placement
+    /// (CAL-1474, CAL-1478).
     pub fn toggle_float_silent<T: RandomSource>(mut self, rand: mut T) {
         if self.journal == none {
             return
         }
         let pitch = rand.next_float()
         self.note(Placing.ToggleFloat(pitch))
+    }
+
+    /// Records the `nextInt(bound)` drawn by `updateShape` (`CoralBlock`, `BaseCoralPlantTypeBlock`,
+    /// `GrowingPlantBodyBlock`) synchronously during a runtime feature placement (CAL-1478).
+    pub fn shape_int_silent(mut self, value: i32) {
+        if self.journal == none {
+            return
+        }
+        self.note(Placing.ShapeInt(value))
     }
 
     /// Journals `StructureTemplate.updateShapeAtEdge` to run live on `Level` after preceding
@@ -1468,6 +1562,9 @@ impl Region {
         self.reach(c, i, facts.ids.air_state)
         let old = u32(self.chunks[c].filled.states[i])
         self.chunks[c].filled.states[i] = u16.wrap(state)
+        if old != state and c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         if facts.is_air(old) and not facts.is_air(state) {
             self.chunks[c].non_air[section] += 1
             if section < 64usize {
@@ -1623,13 +1720,23 @@ impl Region {
         if self.outside(y) or self.chunks[c].imposter {
             return
         }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         let packed = (x & 15) | ((y & 15) << 4) | ((z & 15) << 8)
         self.chunks[c].filled.marked[usize.wrap((y - self.min_y) >> 4)].push(u16.wrap(packed))
     }
 
-    /// `getBiome`: the biome the biome manager zooms to at the block, from the nine chunks.
-    /// Past the nine, the region throws as `getChunk` does: their biomes may not be read.
+    /// `getBiome`: in 26.4 reads directly from the chunk's upscaled 16 × 16 × 16 `BiomeContainer`
+    /// when populated (falling back to `zoom.at` otherwise). Past the region, throws as `getChunk`.
     pub fn biome(self, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+        let c = self.chunk_at(x, z) else fail Thrown { exception: "ReportedException", message: "Exception generating new chunk" }
+        if not self.chunks[c].upscaled_biomes.is_empty() {
+            let max_y = self.min_y + self.height - 1
+            let cy = if y < self.min_y { self.min_y } else { y.min(max_y) }
+            let sec = usize.wrap((cy - self.min_y) >> 4)
+            return i32.wrap(self.chunks[c].upscaled_biomes[sec].get(x & 15, cy & 15, z & 15))
+        }
         return match self.zoom.at(x, y, z) {
             ok(b) => b,
             err(_) => fail Thrown { exception: "ReportedException", message: "Exception generating new chunk" },
@@ -1684,6 +1791,9 @@ impl Region {
         // An imposter's `addEntity` drops it (CAL-1185).
         if self.chunks[c].imposter {
             return
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
         self.chunks[c].entities.push(tag)
     }
@@ -1825,6 +1935,9 @@ impl Region {
     fn data_changed(mut self, x: i32, y: i32, z: i32) {
         self.note(Placing.Data(x, y, z))
         let c = self.chunk_at(x, z) else return
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
         if self.chunks[c].imposter and not self.imposter_data.contains((x, y, z)) {
             self.imposter_data.push((x, y, z))
         }
@@ -2017,24 +2130,6 @@ fn grown_states(states: List<u16>, n: usize, air: u16) -> List<u16> {
     return out
 }
 
-// The first `n` states, in a list just that long.
-fn first_states(states: List<u16>, n: usize) -> List<u16> {
-    var out = List<u16>()
-    if n == 0 {
-        return out
-    }
-    out.reserve(n)
-    unsafe {
-        let d = out.as_mut_ptr()
-        let s = states.as_ptr()
-        for k in 0..n {
-            d.add(k).write(s.add(k).read())
-        }
-        out.set_len(n)
-    }
-    return out
-}
-
 // Where a feature sets blocks as chunks generate (D595).
 impl FeatureAccess for Region {
     fn feature_set(mut self, facts: Facts, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
@@ -2072,9 +2167,21 @@ impl BlockAccess for Region {
     /// `getBlockState`: void air outside the world, air in a section of only air and in the
     /// empty chunks past the nine.
     fn state(self, facts: Facts, x: i32, y: i32, z: i32) -> u32 ! Thrown {
-        let c = self.chunk_at(x, z) else {
-            try self.check_far(x, z)
-            return if self.outside(y) { facts.ids.void_air_state } else { facts.ids.air_state }
+        var c: usize = 0
+        if self.chunk_reach == 1 {
+            let dx = u32.wrap((x >> 4) - self.cx + 1)
+            let dz = u32.wrap((z >> 4) - self.cz + 1)
+            if dx >= 3u32 or dz >= 3u32 {
+                try self.check_far(x, z)
+                return if self.outside(y) { facts.ids.void_air_state } else { facts.ids.air_state }
+            }
+            c = usize(dz * 3u32 + dx)
+        } else {
+            let cc = self.chunk_at(x, z) else {
+                try self.check_far(x, z)
+                return if self.outside(y) { facts.ids.void_air_state } else { facts.ids.air_state }
+            }
+            c = cc
         }
         let ry = y - self.min_y
         if u32.wrap(ry) >= u32.wrap(self.height) {
@@ -2133,10 +2240,47 @@ impl BlockAccess for Region {
         if self.chunks[c].imposter {
             return
         }
-        for t in self.chunks[c].block_ticks {
-            if t.kind == block and t.x == x and t.y == y and t.z == z {
-                return
+        let fast_key = y >= -4096 and y < 1044480 and block < 1048576u32
+        let k = if fast_key { ((u64(block) & 0xFFFFFu64) << 28) | (u64.wrap(y + 4096) << 8) | u64.wrap(((z & 15) << 4) | (x & 15)) } else { 0u64 }
+        if fast_key and self.chunks[c].block_tick_set != none {
+            if let s = mut self.chunks[c].block_tick_set {
+                if s.contains(k) {
+                    return
+                }
+                s.insert(k)
             }
+        } else if fast_key and self.chunks[c].block_ticks.len() >= 8usize {
+            var s = OpenHashSet<u64>()
+            var all_fit = true
+            for t in self.chunks[c].block_ticks {
+                if t.kind == block and t.x == x and t.y == y and t.z == z {
+                    return
+                }
+                if t.y >= -4096 and t.y < 1044480 and t.kind < 1048576u32 {
+                    s.insert(((u64(t.kind) & 0xFFFFFu64) << 28) | (u64.wrap(t.y + 4096) << 8) | u64.wrap(((t.z & 15) << 4) | (t.x & 15)))
+                } else {
+                    all_fit = false
+                }
+            }
+            if all_fit {
+                s.insert(k)
+                self.chunks[c].block_tick_set = some(s)
+            }
+        } else {
+            for t in self.chunks[c].block_ticks {
+                if t.kind == block and t.x == x and t.y == y and t.z == z {
+                    return
+                }
+            }
+            if not fast_key {
+                self.chunks[c].block_tick_set = none
+            }
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
         self.chunks[c].block_ticks.push(Tick { kind: block, x: x, y: y, z: z, priority: priority })
     }
@@ -2151,10 +2295,47 @@ impl BlockAccess for Region {
         if self.chunks[c].imposter {
             return
         }
-        for t in self.chunks[c].fluid_ticks {
-            if t.kind == fluid and t.x == x and t.y == y and t.z == z {
-                return
+        let fast_key = y >= -4096 and y < 1044480 and fluid < 1048576u32
+        let k = if fast_key { ((u64(fluid) & 0xFFFFFu64) << 28) | (u64.wrap(y + 4096) << 8) | u64.wrap(((z & 15) << 4) | (x & 15)) } else { 0u64 }
+        if fast_key and self.chunks[c].fluid_tick_set != none {
+            if let s = mut self.chunks[c].fluid_tick_set {
+                if s.contains(k) {
+                    return
+                }
+                s.insert(k)
             }
+        } else if fast_key and self.chunks[c].fluid_ticks.len() >= 8usize {
+            var s = OpenHashSet<u64>()
+            var all_fit = true
+            for t in self.chunks[c].fluid_ticks {
+                if t.kind == fluid and t.x == x and t.y == y and t.z == z {
+                    return
+                }
+                if t.y >= -4096 and t.y < 1044480 and t.kind < 1048576u32 {
+                    s.insert(((u64(t.kind) & 0xFFFFFu64) << 28) | (u64.wrap(t.y + 4096) << 8) | u64.wrap(((t.z & 15) << 4) | (t.x & 15)))
+                } else {
+                    all_fit = false
+                }
+            }
+            if all_fit {
+                s.insert(k)
+                self.chunks[c].fluid_tick_set = some(s)
+            }
+        } else {
+            for t in self.chunks[c].fluid_ticks {
+                if t.kind == fluid and t.x == x and t.y == y and t.z == z {
+                    return
+                }
+            }
+            if not fast_key {
+                self.chunks[c].fluid_tick_set = none
+            }
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
+        }
+        if c < 16usize {
+            self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
         self.chunks[c].fluid_ticks.push(Tick { kind: fluid, x: x, y: y, z: z, priority: 0 })
     }
@@ -2162,6 +2343,12 @@ impl BlockAccess for Region {
     /// Whether the block has a tick of `block` scheduled: `hasScheduledTick`.
     fn has_block_tick(self, block: u32, x: i32, y: i32, z: i32) -> bool {
         let c = self.chunk_at(x, z) else return false
+        if y >= -4096 and y < 1044480 and block < 1048576u32 {
+            if let s = self.chunks[c].block_tick_set {
+                let k = ((u64(block) & 0xFFFFFu64) << 28) | (u64.wrap(y + 4096) << 8) | u64.wrap(((z & 15) << 4) | (x & 15))
+                return s.contains(k)
+            }
+        }
         for t in self.chunks[c].block_ticks {
             if t.kind == block and t.x == x and t.y == y and t.z == z {
                 return true
@@ -2296,9 +2483,15 @@ impl BlockAccess for Region {
         return self.moving_pistons[k].1
     }
 
-    // Worldgen plays no songs (CAL-143).
+    // Worldgen plays no songs (`self.songs` is empty); runtime placements snapshot `Level.songs`
+    // (CAL-143, CAL-1478).
     fn jukebox_song(self, record: Tag) -> JukeboxSong? {
-        return none
+        return self.songs.of(record)
+    }
+
+    fn draw_shape_int(mut self, bound: i32) -> i32? {
+        _ = bound
+        return self.shape_int_next.take()
     }
 
     fn open_count(self, x: i32, y: i32, z: i32) -> i32 {
